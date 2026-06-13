@@ -386,12 +386,53 @@ function Get-ArchiveGroupBytes {
     return $total
 }
 
+# 字符串在终端的显示宽度：CJK/全角字符按 2 列计，其余按 1 列。
+# Write-Progress（PS7 默认 Minimal 单行视图）按 .NET 字符数布局，会低估全角宽度、导致进度条换行错乱，
+# 故需按真实显示宽度截断文本。
+function Get-DisplayWidth {
+    param([string]$Text)
+    if (-not $Text) { return 0 }
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if (($c -ge 0x1100 -and $c -le 0x115F) -or ($c -ge 0x2E80 -and $c -le 0x303E) -or
+            ($c -ge 0x3041 -and $c -le 0x33FF) -or ($c -ge 0x3400 -and $c -le 0x4DBF) -or
+            ($c -ge 0x4E00 -and $c -le 0x9FFF) -or ($c -ge 0xA000 -and $c -le 0xA4CF) -or
+            ($c -ge 0xAC00 -and $c -le 0xD7A3) -or ($c -ge 0xF900 -and $c -le 0xFAFF) -or
+            ($c -ge 0xFE30 -and $c -le 0xFE4F) -or ($c -ge 0xFF00 -and $c -le 0xFF60) -or
+            ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 } else { $w += 1 }
+    }
+    return $w
+}
+
+# 按显示宽度截断字符串，超出部分以省略号 … 收尾（… 计 1 列）。
+function Limit-DisplayWidth {
+    param([string]$Text, [int]$MaxWidth)
+    if (-not $Text -or $MaxWidth -le 0) { return '' }
+    if ((Get-DisplayWidth $Text) -le $MaxWidth) { return $Text }
+    $sb = [System.Text.StringBuilder]::new()
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $cw = Get-DisplayWidth ([string]$ch)
+        if ($w + $cw -gt $MaxWidth - 1) { break }
+        [void]$sb.Append($ch)
+        $w += $cw
+    }
+    return $sb.ToString() + [char]0x2026
+}
+
 # 解压进度（仅估算显示）：已解出字节 ÷ 源压缩包字节。本仓库内容多为已压缩媒体（接近 store 存储），
 # 估算接近真实；压缩比偏离 1 时仅供参考，上限钳 99%。成败判定与本函数无关，一律以退出码 + 空解压防护为准。
 # "当前文件"取目标目录里创建时间最新的文件——WinRAR 解压完成会把修改时间恢复为档内时间戳，
-# 创建时间才反映真实解压时刻。
+# 创建时间才反映真实解压时刻。标签/状态按终端列宽自适应截断，避免长名或 CJK 全角字符撑破进度条。
 function Show-ExtractionProgress {
     param([object[]]$InFlightItems = @())
+
+    # 终端列宽（无控制台时回退 120）；与 PS7 进度条 MaxWidth(默认120) 取较小值，再留 1 列边。
+    $cols = 120
+    try { $ww = $Host.UI.RawUI.WindowSize.Width; if ($ww -gt 0) { $cols = $ww } } catch { }
+    $budget = [Math]::Max(40, [Math]::Min($cols, 120) - 1)
+    $barReserve = 22
 
     foreach ($item in $InFlightItems) {
         $done = [long]0
@@ -405,9 +446,18 @@ function Show-ExtractionProgress {
             }
         } catch { }
         $pct = if ($item.TotalBytes -gt 0) { [Math]::Min(99, [int](100 * $done / $item.TotalBytes)) } else { 0 }
-        $status = "约 {0}%（{1:N1} / {2:N1} MB）" -f $pct, ($done / 1MB), ($item.TotalBytes / 1MB)
-        if ($latest) { $status += " · $latest" }
-        Write-Progress -Id $item.ProgressId -Activity $item.Label -Status $status -PercentComplete $pct
+
+        # 标签 + 状态 + 进度条需塞进一行：标签占 ≤40% 预算，进度条预留 $barReserve 列，余下留给状态（优先裁文件名）。
+        $activity = Limit-DisplayWidth -Text $item.Label -MaxWidth ([Math]::Max(16, [int]($budget * 0.4)))
+        $head = "约 {0}%（{1:N1} / {2:N1} MB）" -f $pct, ($done / 1MB), ($item.TotalBytes / 1MB)
+        $statusRoom = [Math]::Max(8, $budget - (Get-DisplayWidth $activity) - $barReserve)
+        $status = $head
+        if ($latest) {
+            $nameRoom = $statusRoom - (Get-DisplayWidth $head) - 3
+            if ($nameRoom -ge 4) { $status = $head + ' · ' + (Limit-DisplayWidth -Text $latest -MaxWidth $nameRoom) }
+        }
+        $status = Limit-DisplayWidth -Text $status -MaxWidth $statusRoom
+        Write-Progress -Id $item.ProgressId -Activity $activity -Status $status -PercentComplete $pct
     }
 }
 
