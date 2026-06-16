@@ -587,10 +587,9 @@ function Limit-DisplayWidth {
     return $sb.ToString() + [char]0x2026
 }
 
-# 以兼容方式输出进度条：PowerShell 7 强制切到 Classic 视图后再写入，随后恢复原设置。
-# 原因：PS7 默认 Minimal 单行视图会把状态栏补空格撑满整行，但其宽度计算按 .NET 字符数低估 CJK 全角宽度，
-# 长中日文文件名会把右方括号挤到下一行；Classic 视图把 Activity / Status / Bar 分三行，可稳定规避此问题。
-# Windows PowerShell 5.1 没有 $PSStyle，保持默认视图即可。
+# 以兼容方式输出进度条：PS7 下临时将 MaxWidth 设为调用方计算的补偿值（抵消 CJK 宽度赤字），
+# 保持 Minimal 单行视图（不用 Classic 以免产生保留区块空白和顶掉日志的问题）。
+# Windows PowerShell 5.1 没有 $PSStyle，直接写入即可。
 function Write-ClassicProgress {
     param(
         [Parameter(Mandatory)][int]$Id,
@@ -602,15 +601,12 @@ function Write-ClassicProgress {
     )
 
     $restoreStyle = $false
-    $oldView = $null
     $oldMaxWidth = $null
     try {
         if ($null -ne $PSStyle -and $null -ne $PSStyle.Progress) {
             $restoreStyle = $true
-            $oldView = $PSStyle.Progress.View
             $oldMaxWidth = $PSStyle.Progress.MaxWidth
-            $PSStyle.Progress.View = 'Classic'
-            $PSStyle.Progress.MaxWidth = [Math]::Max(18, [Math]::Min($MaxWidth, 120))
+            $PSStyle.Progress.MaxWidth = [Math]::Max(18, $MaxWidth)
         }
 
         if ($Completed) {
@@ -620,7 +616,6 @@ function Write-ClassicProgress {
         }
     } finally {
         if ($restoreStyle) {
-            $PSStyle.Progress.View = $oldView
             $PSStyle.Progress.MaxWidth = $oldMaxWidth
         }
     }
@@ -629,16 +624,16 @@ function Write-ClassicProgress {
 # 解压进度（仅估算显示）：已解出字节 ÷ 源压缩包字节。本仓库内容多为已压缩媒体（接近 store 存储），
 # 估算接近真实；压缩比偏离 1 时仅供参考，上限钳 99%。成败判定与本函数无关，一律以退出码 + 空解压防护为准。
 # "当前文件"取目标目录里创建时间最新的文件——WinRAR 解压完成会把修改时间恢复为档内时间戳，
-# 创建时间才反映真实解压时刻。PS7 中进度条渲染强制使用 Classic 视图，标签/状态再按终端列宽自适应截断。
+# 创建时间才反映真实解压时刻。
+# PS7 Minimal 视图按 .NET 字符数为状态栏补空格，低估 CJK 全角宽度后把右方括号挤到下一行。
+# 修复方式：保留 Minimal（不用 Classic 以免产生保留区块空白），但把 MaxWidth 减去
+# activity+status 的 CJK 宽度赤字（显示宽度 − 字符数），使实际渲染宽度回落到窗口列宽以内。
 function Show-ExtractionProgress {
     param([object[]]$InFlightItems = @())
 
-    # 终端列宽（无控制台时回退 120）；Classic 视图按多行渲染，Activity/Status 分别按独立行宽截断。
     $cols = 120
     try { $ww = $Host.UI.RawUI.WindowSize.Width; if ($ww -gt 0) { $cols = $ww } } catch { }
-    $progressWidth = [Math]::Max(18, [Math]::Min($cols, 120))
-    $activityRoom = [Math]::Max(8, $progressWidth - 4)
-    $statusRoom = [Math]::Max(8, $progressWidth - 6)
+    $budget = [Math]::Max(40, [Math]::Min($cols, 120) - 1)
 
     foreach ($item in $InFlightItems) {
         $done = [long]0
@@ -653,15 +648,20 @@ function Show-ExtractionProgress {
         } catch { }
         $pct = if ($item.TotalBytes -gt 0) { [Math]::Min(99, [int](100 * $done / $item.TotalBytes)) } else { 0 }
 
-        $activity = Limit-DisplayWidth -Text $item.Label -MaxWidth $activityRoom
+        $activity = Limit-DisplayWidth -Text $item.Label -MaxWidth ([Math]::Max(16, [int]($budget * 0.5)))
         $head = "约 {0}%（{1:N1} / {2:N1} MB）" -f $pct, ($done / 1MB), ($item.TotalBytes / 1MB)
+        $statusRoom = [Math]::Max(8, $budget - (Get-DisplayWidth $activity) - 3)
         $status = $head
         if ($latest) {
             $nameRoom = $statusRoom - (Get-DisplayWidth $head) - 3
             if ($nameRoom -ge 4) { $status = $head + ' · ' + (Limit-DisplayWidth -Text $latest -MaxWidth $nameRoom) }
         }
         $status = Limit-DisplayWidth -Text $status -MaxWidth $statusRoom
-        Write-ClassicProgress -Id $item.ProgressId -Activity $activity -Status $status -PercentComplete $pct -MaxWidth $progressWidth
+
+        # PS7 MaxWidth 补偿：deficit = 文本真实显示宽度 − .NET 字符数（即全角字被多占的列数）
+        $deficit = ((Get-DisplayWidth $activity) - $activity.Length) + ((Get-DisplayWidth $status) - $status.Length)
+        $maxWidth = [Math]::Max(18, $cols - $deficit - 2)
+        Write-ClassicProgress -Id $item.ProgressId -Activity $activity -Status $status -PercentComplete $pct -MaxWidth $maxWidth
     }
 }
 
