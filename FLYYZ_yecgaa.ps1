@@ -516,6 +516,11 @@ function Start-WinRARExtract {
         "`"$TargetDir\`""
     ) -PassThru -NoNewWindow
 
+    # 5.1 下 Start-Process -PassThru 的进程对象若不先取一次句柄，退出后 .ExitCode 会变 $null
+    # （$null -ne 0 判真 → 误报解压失败、放弃删源）。读一次 .Handle 强制保留内核句柄，
+    # 使 WaitForExit()/ExitCode 在 5.1 与 7 下都可靠。
+    try { $null = $proc.Handle } catch { }
+
     return [pscustomobject]@{ Proc = $proc; ArchivePath = $ArchivePath; TargetDir = $TargetDir }
 }
 
@@ -603,9 +608,11 @@ function Limit-DisplayWidth {
     return $sb.ToString() + [char]0x2026
 }
 
-# 以兼容方式输出进度条：PS7 下临时将 MaxWidth 设为调用方计算的补偿值（抵消 CJK 宽度赤字），
-# 保持 Minimal 单行视图（不用 Classic 以免产生保留区块空白和顶掉日志的问题）。
-# Windows PowerShell 5.1 没有 $PSStyle，直接写入即可。
+# 进度条输出：PS7 下临时把 MaxWidth 设为调用方算好的补偿值（抵消 CJK 宽度赤字），
+# 保持 Minimal 单行视图（不用 Classic 以免产生保留区块空白、顶掉日志）。
+# Windows PowerShell 5.1 没有 $PSStyle，只有占用底部保留区的经典进度条——它与 CJK 全角日志
+# 叠加时会错位重绘（字符重影、日志被顶掉），又无法像 PS7 那样压窄 MaxWidth 规避。进度仅为估算
+# 显示、不参与成败判定，故 5.1 下整体不渲染进度，靠每个包的 [EXTRACT] 日志即可。
 function Write-ClassicProgress {
     param(
         [Parameter(Mandatory)][int]$Id,
@@ -616,24 +623,18 @@ function Write-ClassicProgress {
         [int]$MaxWidth = 120
     )
 
-    $restoreStyle = $false
-    $oldMaxWidth = $null
-    try {
-        if ($null -ne $PSStyle -and $null -ne $PSStyle.Progress) {
-            $restoreStyle = $true
-            $oldMaxWidth = $PSStyle.Progress.MaxWidth
-            $PSStyle.Progress.MaxWidth = [Math]::Max(18, $MaxWidth)
-        }
+    if ($null -eq $PSStyle -or $null -eq $PSStyle.Progress) { return }
 
+    $oldMaxWidth = $PSStyle.Progress.MaxWidth
+    try {
+        $PSStyle.Progress.MaxWidth = [Math]::Max(18, $MaxWidth)
         if ($Completed) {
             Write-Progress -Id $Id -Activity $Activity -Completed
         } else {
             Write-Progress -Id $Id -Activity $Activity -Status $Status -PercentComplete $PercentComplete
         }
     } finally {
-        if ($restoreStyle) {
-            $PSStyle.Progress.MaxWidth = $oldMaxWidth
-        }
+        $PSStyle.Progress.MaxWidth = $oldMaxWidth
     }
 }
 
@@ -646,6 +647,9 @@ function Write-ClassicProgress {
 # activity+status 的 CJK 宽度赤字（显示宽度 − 字符数），使实际渲染宽度回落到窗口列宽以内。
 function Show-ExtractionProgress {
     param([object[]]$InFlightItems = @())
+
+    # 5.1 渲染不了单行进度（见 Write-ClassicProgress）：直接跳过，省去每 300ms 的无谓目录枚举
+    if ($null -eq $PSStyle -or $null -eq $PSStyle.Progress) { return }
 
     $cols = 120
     try { $ww = $Host.UI.RawUI.WindowSize.Width; if ($ww -gt 0) { $cols = $ww } } catch { }
@@ -691,7 +695,7 @@ function Complete-OldestExtraction {
         Show-ExtractionProgress -InFlightItems $InFlight.ToArray()
     }
     [void]$InFlight.Dequeue()
-    Write-Progress -Id $oldest.ProgressId -Activity $oldest.Label -Completed
+    Write-ClassicProgress -Id $oldest.ProgressId -Activity $oldest.Label -Completed
     $ok = Complete-WinRARExtract -ExtractJob $oldest.ExtractJob
     return [pscustomobject]@{ Task = $oldest.Task; Success = $ok }
 }
