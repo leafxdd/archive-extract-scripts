@@ -3,12 +3,13 @@
 .SYNOPSIS
     FLYYZ/yecgaa 手动分类融合解压脚本（全 WinRAR 版）
 .DESCRIPTION
-    1. 扫描工作目录中的 .mp4，对每个文件弹出方向键菜单手动选择管线：
-       FLYYZ（密码 FLYYZ）/ yecgaa（密码 yecgaa）/ 跳过。
+    1. 扫描工作目录中的 .mp4 与裸压缩包（zip/7z/rar/各类分卷，非 F_*/Y_* 编号名），
+       对每个来源弹出方向键菜单手动选择管线：FLYYZ（密码 FLYYZ）/ yecgaa（密码 yecgaa）/ 跳过。
        全部询问完毕后才开始处理（需先知道每组总数，才能确定编号补零宽度）。
-    2. .mp4 -> .zip 还原的同时按组重命名：FLYYZ 组为 F_1.zip、F_2.zip…，
-       yecgaa 组为 Y_1.zip…；组内数量达两位数时补零（F_01），三位数 F_001，以此类推。
-    3. 第一层：F_xx.zip 解压到 output0\FLYYZ\F_xx\，Y_xx.zip 解压到 output0\yecgaa\Y_xx\。
+    2. 还原/改名为编号名：.mp4 -> F_1.zip、F_2.zip…（yecgaa 组为 Y_1.zip…）；
+       裸压缩包整组改名并保留真实扩展名（F_3.7z、F_4.zip+F_4.z01…）。
+       组内数量达两位数时补零（F_01），三位数 F_001，以此类推。
+    3. 第一层：编号名入口（F_xx.zip / F_xx.7z 等）解压到 output0\FLYYZ\F_xx\，Y_xx 同理。
     4. 最终层：把 output0\<来源>\<编号名>\ 中发现的压缩包全部解压到 output\<编号名>\
        （输出不再分来源，密码仍按组区分；不做 smart 判断，固定落到编号名目录）。
     5. 只有整条解压链全部成功后，才删除该链的源文件与中间压缩包；失败链保留以便排查。
@@ -494,6 +495,72 @@ function Remove-ArchiveGroup {
     }
 }
 
+# 把整个分卷组改名为新基础名（保留各卷真实后缀：.zip / .z01 / .7z.001 / .part2.rar / .r00 …），
+# 分组模式与 Remove-ArchiveGroup 一致。分卷解压靠文件名配套，绝不能只改组内一部分：
+# 任一目标名被占用时整组退避为 <新名>__2、__3…（编号名模式 F_\d+(__\d+)? 仍可识别）；
+# 中途失败自动回滚已改名的卷，避免留下残缺分卷组。成功返回 @{ Base; Count }，失败返回 $null。
+function Rename-ArchiveGroup {
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Entry,
+        [Parameter(Mandatory)][string]$NewBase
+    )
+
+    $groupPattern = switch -Regex ($Entry.Type) {
+        '^(zip-z|zip-z01)$' { '^{0}\.z\d+$' -f [regex]::Escape($Entry.Base) }
+        '^(zip|7z)-001$'    { '^{0}\.{1}\.\d+$' -f [regex]::Escape($Entry.Base), (($Entry.Type -split '-')[0]) }
+        '^rar-part$'        { '^{0}\.part\d+\.rar$' -f [regex]::Escape($Entry.Base) }
+        '^rar-r00$'         { '^{0}\.r\d\d$' -f [regex]::Escape($Entry.Base) }
+        default             { $null }
+    }
+
+    $members = @()
+    if ($groupPattern) {
+        $members += @(Get-ChildItem -LiteralPath $Entry.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $groupPattern })
+    }
+    # 主卷不在组模式内时单独计入（zip-z 的 .zip 主卷、rar-r00 的 .rar 主卷、所有单文件档）
+    if ((-not $groupPattern -or (Split-Path -Leaf $Entry.Path) -notmatch $groupPattern) -and (Test-Path -LiteralPath $Entry.Path)) {
+        $members += @(Get-Item -LiteralPath $Entry.Path -Force -ErrorAction SilentlyContinue)
+    }
+    $members = @($members | Where-Object { $null -ne $_ })
+    if ($members.Count -eq 0) { return $null }
+
+    # 各卷后缀 = 原名去掉基础名的剩余部分（组模式均以基础名字面开头，Substring 安全）
+    $suffixes = @($members | ForEach-Object { $_.Name.Substring($Entry.Base.Length) })
+
+    # 选一个全组无冲突的新基础名：优先 NewBase，任一目标被占用则整组退避 __2、__3…
+    $finalBase = $null
+    for ($i = 1; $i -lt 10000; $i++) {
+        $candidate = if ($i -eq 1) { $NewBase } else { "{0}__{1}" -f $NewBase, $i }
+        $conflict = $false
+        foreach ($suffix in $suffixes) {
+            if (Test-Path -LiteralPath (Join-Path $Entry.Dir ($candidate + $suffix))) { $conflict = $true; break }
+        }
+        if (-not $conflict) { $finalBase = $candidate; break }
+    }
+    if ($null -eq $finalBase) {
+        Write-Host "[ERROR] 无法为压缩包组生成唯一编号名: $($Entry.Base)" -ForegroundColor Red
+        return $null
+    }
+
+    $done = New-Object 'System.Collections.Generic.List[object]'
+    try {
+        for ($i = 0; $i -lt $members.Count; $i++) {
+            $newName = $finalBase + $suffixes[$i]
+            Rename-Item -LiteralPath $members[$i].FullName -NewName $newName -ErrorAction Stop
+            $done.Add([pscustomobject]@{ NewPath = (Join-Path $Entry.Dir $newName); OldName = $members[$i].Name })
+        }
+        return [pscustomobject]@{ Base = $finalBase; Count = $members.Count }
+    } catch {
+        Write-Host "[ERROR] 压缩包改名失败: $($Entry.Base) - $_" -ForegroundColor Red
+        foreach ($r in $done) {
+            try { Rename-Item -LiteralPath $r.NewPath -NewName $r.OldName -ErrorAction Stop } catch {
+                Write-Host "  [WARN] 回滚失败: $(Split-Path -Leaf $r.NewPath) -> $($r.OldName)" -ForegroundColor Yellow
+            }
+        }
+        return $null
+    }
+}
+
 # ==================== 解压包装（全部使用 WinRAR）====================
 # 启动一个 WinRAR 解压进程（不等待）。返回任务句柄，由 Complete-WinRARExtract 收割。
 # WinRAR.exe 是 GUI 程序，必须等进程退出才能拿到真实退出码；-or = 同名自动改名兜底；-inul = 禁错误弹窗，防无人值守卡死。
@@ -769,18 +836,23 @@ function Remove-FailedExtractionTemp {
 }
 
 # ==================== 管线处理 ====================
-function Convert-ClassifiedMp4ToZip {
+# 手动分类初始来源并统一编号：.mp4 还原为 F_x.zip / Y_x.zip；裸压缩包（zip/7z/rar/各类分卷，
+# 非 F_*/Y_* 编号名）整组改名为编号名并保留真实扩展名（F_3.7z、F_4.zip+F_4.z01…）。
+# 已是编号名的入口属上次运行遗留，步骤 1 按名字前缀直接进管线，不重复询问。
+function Convert-ClassifiedSources {
     param([string[]]$ExcludeDirs)
 
     $mp4Files = @(Get-FilesWithPrunedDirs -RootDir $WorkDir -ExcludeDirs $ExcludeDirs |
         Where-Object { $_.Extension -ieq '.mp4' })
+    $rawEntries = @(Get-ArchiveEntrypoints -RootDir $WorkDir -ExcludeDirs $ExcludeDirs |
+        Where-Object { $null -eq (Get-ProfileForName -BaseName $_.Base) })
 
-    if ($mp4Files.Count -eq 0) {
-        Write-Host "未发现待分类的 .mp4 文件" -ForegroundColor Gray
+    if ($mp4Files.Count -eq 0 -and $rawEntries.Count -eq 0) {
+        Write-Host "未发现待分类的 .mp4 / 压缩包文件" -ForegroundColor Gray
         return
     }
 
-    # 先把所有文件逐个问完：补零宽度取决于每组总数，必须在改名前确定。
+    # 先把所有来源逐个问完：补零宽度取决于每组总数（.mp4 与裸压缩包合并计数），必须在改名前确定。
     $classified = @()
     $skipped = 0
     foreach ($file in $mp4Files) {
@@ -789,7 +861,16 @@ function Convert-ClassifiedMp4ToZip {
             $skipped++
             continue
         }
-        $classified += [pscustomobject]@{ File = $file; Profile = $archiveProfile }
+        $classified += [pscustomobject]@{ Kind = 'mp4'; File = $file; Entry = $null; Profile = $archiveProfile }
+    }
+    foreach ($entry in $rawEntries) {
+        $display = "{0}（{1}）" -f (Split-Path -Leaf $entry.Path), (Get-EntryLabel -Entry $entry)
+        $archiveProfile = Select-ProfileForFile -DisplayName $display
+        if ($null -eq $archiveProfile) {
+            $skipped++
+            continue
+        }
+        $classified += [pscustomobject]@{ Kind = 'archive'; File = $null; Entry = $entry; Profile = $archiveProfile }
     }
 
     $groupCounts = @{}
@@ -814,13 +895,24 @@ function Convert-ClassifiedMp4ToZip {
         $width = ([string]$groupCounts[$key]).Length
         $newBase = "{0}_{1}" -f $item.Profile.Prefix, $counters[$key].ToString("D$width")
 
-        $desiredZipPath = Join-Path $item.File.DirectoryName ($newBase + ".zip")
-        $zipPath = Get-UniqueFilePath -FilePath $desiredZipPath
-        try {
-            Rename-Item -LiteralPath $item.File.FullName -NewName (Split-Path -Leaf $zipPath) -ErrorAction Stop
-            Write-Host "[RENAME] $($item.File.Name) -> $(Split-Path -Leaf $zipPath) [$($item.Profile.Display)]" -ForegroundColor Green
-        } catch {
-            Write-Host "[ERROR] MP4 重命名失败: $($item.File.Name) - $_" -ForegroundColor Red
+        if ($item.Kind -eq 'mp4') {
+            $desiredZipPath = Join-Path $item.File.DirectoryName ($newBase + ".zip")
+            $zipPath = Get-UniqueFilePath -FilePath $desiredZipPath
+            try {
+                Rename-Item -LiteralPath $item.File.FullName -NewName (Split-Path -Leaf $zipPath) -ErrorAction Stop
+                Write-Host "[RENAME] $($item.File.Name) -> $(Split-Path -Leaf $zipPath) [$($item.Profile.Display)]" -ForegroundColor Green
+            } catch {
+                Write-Host "[ERROR] MP4 重命名失败: $($item.File.Name) - $_" -ForegroundColor Red
+            }
+        } else {
+            # 失败时 Rename-ArchiveGroup 已输出错误并回滚，保留原名（步骤 1 会按未分类跳过，下次可重试）
+            $oldLeaf = Split-Path -Leaf $item.Entry.Path
+            $renamed = Rename-ArchiveGroup -Entry $item.Entry -NewBase $newBase
+            if ($null -ne $renamed) {
+                $newLeaf = $renamed.Base + $oldLeaf.Substring($item.Entry.Base.Length)
+                $volNote = if ($renamed.Count -gt 1) { "（整组 $($renamed.Count) 卷）" } else { "" }
+                Write-Host "[RENAME] $oldLeaf -> $newLeaf$volNote [$($item.Profile.Display)]" -ForegroundColor Green
+            }
         }
     }
 }
@@ -1021,9 +1113,9 @@ Write-Host ""
 foreach ($dir in @($Output0, $Output)) { New-DirectoryIfMissing -Path $dir }
 $excludeDirs = @($Output0, $Output)
 
-Write-Host "步骤 0: 手动分类并还原 .mp4 -> F_*.zip / Y_*.zip" -ForegroundColor Yellow
+Write-Host "步骤 0: 手动分类 .mp4 / 裸压缩包 -> F_* / Y_* 编号名" -ForegroundColor Yellow
 Write-Host "----------------------------------------"
-Convert-ClassifiedMp4ToZip -ExcludeDirs $excludeDirs
+Convert-ClassifiedSources -ExcludeDirs $excludeDirs
 
 Write-Host "`n步骤 1: 初始入口 -> output0\<来源>\<编号名>" -ForegroundColor Yellow
 Write-Host "----------------------------------------"
