@@ -689,10 +689,10 @@ function Get-ArchiveEntryCleanupKey {
     return "{0}|{1}" -f $Entry.Type, (Get-NormalizedPath -Path $Entry.Path)
 }
 
-# 跨链分卷重组：该来源有种打包法是「内层先切分卷（zip/7z/rar 各式），再把每一卷单独包一层
-# zip 伪装成 mp4」。stage0 的隔离目录会把同一分卷组拆散到多个 output0\<入口名>\，最终层从
+# 跨链分卷重组：有的来源打包法是「内层先切分卷（zip/7z/rar 各式），再把每一卷单独包一层
+# zip 伪装成 mp4」。stage0 的隔离目录会把同一分卷组拆散到多个 output0\<入口名>\，下一层从
 # 入口卷解压时因找不到后续卷而失败（WinRAR 无跨目录找卷能力，实测 exit=6 且零产出）。
-# 故在最终层扫描前把分散的同组分卷移动到入口卷所在目录聚齐，并把贡献链的清理条目并入
+# 故在下一层扫描前把分散的同组分卷移动到入口卷所在目录聚齐，并把贡献链的清理条目并入
 # 宿主链——整组解压成功才删除全部相关源，失败则全部保留，与链式清理模型一致。
 # 保守护栏（命中即整组不动并 [WARN]，维持「失败保源」现状，绝不冒误删风险）：
 #   - 组内找不到入口卷（.zip/.rar 主卷或 .001/part1 首卷）；
@@ -983,7 +983,7 @@ if ($resumedJobs.Count -gt 0) {
     $successfulJobs = @($successfulJobs + $resumedJobs)
 }
 
-# 内层分卷被拆装进多个外层 mp4 时，把分散在各 stage0 目录的同组分卷聚齐并合并链（详见函数注释）
+# 内层分卷被拆装进多个外层源时，把分散在各 stage0 目录的同组分卷聚齐并合并链（详见函数注释）
 $successfulJobs = @(Merge-SplitVolumeGroups -Jobs $successfulJobs)
 
 Write-Host "`n步骤 2: output0 -> output (smart)" -ForegroundColor Yellow
