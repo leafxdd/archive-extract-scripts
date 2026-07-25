@@ -689,6 +689,131 @@ function Get-ArchiveEntryCleanupKey {
     return "{0}|{1}" -f $Entry.Type, (Get-NormalizedPath -Path $Entry.Path)
 }
 
+# 跨链分卷重组：该来源有种打包法是「内层先切分卷（zip/7z/rar 各式），再把每一卷单独包一层
+# zip 伪装成 mp4」。stage0 的隔离目录会把同一分卷组拆散到多个 output0\<入口名>\，最终层从
+# 入口卷解压时因找不到后续卷而失败（WinRAR 无跨目录找卷能力，实测 exit=6 且零产出）。
+# 故在最终层扫描前把分散的同组分卷移动到入口卷所在目录聚齐，并把贡献链的清理条目并入
+# 宿主链——整组解压成功才删除全部相关源，失败则全部保留，与链式清理模型一致。
+# 保守护栏（命中即整组不动并 [WARN]，维持「失败保源」现状，绝不冒误删风险）：
+#   - 组内找不到入口卷（.zip/.rar 主卷或 .001/part1 首卷）；
+#   - 同组同名卷出现在多个目录（无法判断哪份为准）；
+#   - 贡献目录里除本组卷外还有其他文件（罕见混装，并链会引入误删风险）。
+# 移动中途失败不回滚：组不完整会让最终层失败、宿主链保留全部已并入的源，重跑可续。
+function Merge-SplitVolumeGroups {
+    param([object[]]$Jobs = @())
+
+    if ($Jobs.Count -lt 2) { return @($Jobs) }
+
+    # 第一遍：收集所有 job 目录（递归）里的分卷成员，按「类型|组名」分组。
+    # 后续卷直接入组；.zip/.rar 主卷暂存，仅当同组后续卷存在时才纳入（单个 zip/rar 不是分卷）。
+    $groups = @{}
+    $mains  = @{}
+    foreach ($job in $Jobs) {
+        if (-not $job.Stage0Dir -or -not (Test-Path -LiteralPath $job.Stage0Dir)) { continue }
+        foreach ($f in @(Get-ChildItem -LiteralPath $job.Stage0Dir -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+            $name = $f.Name
+            $key = $null; $part = -1; $isMain = $false
+            if ($name -match '^(?<stem>.+?)\.(?<fmt>zip|7z)\.(?<part>\d+)$') {
+                $key = "001|{0}|{1}" -f $Matches.fmt.ToLowerInvariant(), $Matches.stem
+                [void][int]::TryParse($Matches.part, [ref]$part)
+            } elseif ($name -match '^(?<stem>.+?)\.z(?<part>\d+)$') {
+                $key = "z|{0}" -f $Matches.stem
+                [void][int]::TryParse($Matches.part, [ref]$part)
+            } elseif ($name -match '^(?<stem>.+?)\.part(?<part>\d+)\.rar$') {
+                $key = "part|{0}" -f $Matches.stem
+                [void][int]::TryParse($Matches.part, [ref]$part)
+            } elseif ($name -match '^(?<stem>.+?)\.r\d\d$') {
+                $key = "r|{0}" -f $Matches.stem
+                $part = 2
+            } elseif ($f.Extension -ieq '.zip') {
+                $key = "z|{0}" -f $f.BaseName; $isMain = $true
+            } elseif ($f.Extension -ieq '.rar') {
+                $key = "r|{0}" -f $f.BaseName; $isMain = $true
+            } else { continue }
+
+            $member = [pscustomobject]@{ Job = $job; File = $f; Part = $part; IsMain = $isMain }
+            $table = if ($isMain) { $mains } else { $groups }
+            if (-not $table.ContainsKey($key)) { $table[$key] = New-Object 'System.Collections.Generic.List[object]' }
+            $table[$key].Add($member)
+        }
+    }
+
+    # 第二遍：对跨多个 job 的组做护栏检查，通过则移卷聚齐并合并链
+    $removedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($key in @($groups.Keys)) {
+        $members = New-Object 'System.Collections.Generic.List[object]'
+        $members.AddRange($groups[$key])
+        if ($mains.ContainsKey($key)) { $members.AddRange($mains[$key]) }
+
+        $jobsByDir = @{}
+        foreach ($m in $members) { $jobsByDir[(Get-NormalizedPath $m.Job.Stage0Dir)] = $m.Job }
+        if ($jobsByDir.Count -lt 2) { continue }
+
+        $parts = $key -split '\|'
+        $kind = $parts[0]
+        $stem = $parts[-1]
+
+        $dup = @($members | Group-Object { $_.File.Name } | Where-Object { $_.Count -gt 1 })
+        if ($dup.Count -gt 0) {
+            Write-Host "[WARN] 分卷组 $stem 存在重名卷（$($dup[0].Name)），跳过重组" -ForegroundColor Yellow
+            continue
+        }
+
+        $entryMember = $null
+        if ($kind -eq 'z' -or $kind -eq 'r') {
+            $entryMember = @($members | Where-Object { $_.IsMain }) | Select-Object -First 1
+            if ($null -eq $entryMember -and $kind -eq 'z') {
+                # 无 .zip 主卷的 PKZIP 分卷：入口是 .z01（与 Get-ArchiveEntrypoints 的 zip-z01 一致）
+                $entryMember = @($members | Where-Object { $_.Part -eq 1 }) | Select-Object -First 1
+            }
+        } else {
+            $entryMember = @($members | Where-Object { $_.Part -eq 1 }) | Select-Object -First 1
+        }
+        if ($null -eq $entryMember) {
+            Write-Host "[WARN] 分卷组 $stem 缺少入口卷，跳过重组" -ForegroundColor Yellow
+            continue
+        }
+
+        $hostJob = $entryMember.Job
+        $hostDirKey = Get-NormalizedPath $hostJob.Stage0Dir
+        $hostDir = $entryMember.File.DirectoryName
+
+        $memberPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($m in $members) { [void]$memberPaths.Add((Get-NormalizedPath $m.File.FullName)) }
+        $contribJobs = @($jobsByDir.Keys | Where-Object { $_ -ne $hostDirKey } | ForEach-Object { $jobsByDir[$_] })
+        $blocked = $false
+        foreach ($cj in $contribJobs) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $cj.Stage0Dir -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                if (-not $memberPaths.Contains((Get-NormalizedPath $f.FullName))) {
+                    Write-Host "[WARN] 分卷组 $stem 的贡献目录 $($cj.Name) 含组外文件（$($f.Name)），跳过重组" -ForegroundColor Yellow
+                    $blocked = $true
+                    break
+                }
+            }
+            if ($blocked) { break }
+        }
+        if ($blocked) { continue }
+
+        Write-Host "[REGROUP] 分卷组 ${stem}: 跨 $($jobsByDir.Count) 条链聚合到 $($hostJob.Name)" -ForegroundColor Cyan
+        foreach ($m in @($members | Where-Object { (Get-NormalizedPath $_.Job.Stage0Dir) -ne $hostDirKey })) {
+            try {
+                Move-Item -LiteralPath $m.File.FullName -Destination (Join-Path $hostDir $m.File.Name) -ErrorAction Stop
+                Write-Host "  [MOVE] $($m.Job.Name)\$($m.File.Name) -> $($hostJob.Name)\" -ForegroundColor DarkGray
+            } catch {
+                Write-Host "  [ERROR] 移动分卷失败: $($m.File.Name) - $_" -ForegroundColor Red
+            }
+        }
+        foreach ($cj in $contribJobs) {
+            $hostJob.CleanupEntries = @(@($hostJob.CleanupEntries) + @($cj.CleanupEntries) | Where-Object { $null -ne $_ })
+            [void]$removedDirs.Add((Get-NormalizedPath $cj.Stage0Dir))
+            Write-Host "  [MERGE] 链 $($cj.Name) 并入 $($hostJob.Name)" -ForegroundColor DarkGray
+        }
+    }
+
+    if ($removedDirs.Count -eq 0) { return @($Jobs) }
+    return @($Jobs | Where-Object { -not $removedDirs.Contains((Get-NormalizedPath $_.Stage0Dir)) })
+}
+
 function Invoke-CompletedChainCleanup {
     param([object[]]$Chains)
 
@@ -857,6 +982,9 @@ if ($resumedJobs.Count -gt 0) {
     Write-Host "`n恢复已有 output0 中间任务: $($resumedJobs.Count) 个" -ForegroundColor Yellow
     $successfulJobs = @($successfulJobs + $resumedJobs)
 }
+
+# 内层分卷被拆装进多个外层 mp4 时，把分散在各 stage0 目录的同组分卷聚齐并合并链（详见函数注释）
+$successfulJobs = @(Merge-SplitVolumeGroups -Jobs $successfulJobs)
 
 Write-Host "`n步骤 2: output0 -> output (smart)" -ForegroundColor Yellow
 Write-Host "----------------------------------------"
