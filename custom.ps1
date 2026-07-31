@@ -3,8 +3,10 @@
 .SYNOPSIS
     自定义密码直解脚本（全 WinRAR 版）
 .DESCRIPTION
-    查找并解压 .zip / .z01 / .7z / .7z.001 / .rar / 各类分卷，单层管线，密码用 -Password 指定，
-    不传则运行时询问。默认解到 output\<相对路径>\，加 -InPlace 则就地平铺到压缩包所在目录。
+    查找并解压 .zip / .z01 / .7z / .7z.001 / .rar / 各类分卷，单层管线。双击/直接运行即交互：
+    输入密码（无密码直接回车），再用方向键菜单选择落位方式与删除策略。也可用参数跳过交互：
+    -Password 指定密码，-Mode output|inplace（或 -InPlace）指定落位，-KeepFiles 保留源。
+    默认解到 output\<相对路径>\，inplace 则就地平铺到压缩包所在目录。
     两种模式都不套压缩包同名文件夹：每个入口先解到隔离临时目录（带解压校验），成功后把内容
     并入目标目录，冲突自动改名，绝不覆盖；只有该入口解压成功后才删除其源文件。
 .NOTES
@@ -17,6 +19,7 @@
 param(
     [string]$WorkDir = $PSScriptRoot,
     [string]$Password = "",
+    [ValidateSet('', 'output', 'inplace')][string]$Mode = "",
     [switch]$InPlace = $false,
     [switch]$KeepFiles = $false,
     [int]$Parallel = 1
@@ -133,6 +136,170 @@ function Get-EntryLabel {
         'rar-part' { return 'rar分卷(part1)' }
         'rar-r00'  { return 'rar分卷(r00)' }
         default    { return $Entry.Type }
+    }
+}
+
+# ==================== 方向键菜单 ====================
+function Show-Menu {
+    param(
+        [Parameter(Mandatory)][string]$Title,
+        [Parameter(Mandatory)][string[]]$Options
+    )
+
+    $selected = 0
+    $cursorVisible = [Console]::CursorVisible
+    [Console]::CursorVisible = $false
+
+    $topLeft = [char]0x2554
+    $topRight = [char]0x2557
+    $bottomLeft = [char]0x255A
+    $bottomRight = [char]0x255D
+    $horizontal = [char]0x2550
+    $vertical = [char]0x2551
+    $middleLeft = [char]0x2560
+    $middleRight = [char]0x2563
+
+    function Get-DisplayWidth {
+        param([string]$Text)
+
+        $width = 0
+        foreach ($char in $Text.ToCharArray()) {
+            $code = [int]$char
+            if (($code -ge 0x1100 -and $code -le 0x115F) -or
+                ($code -ge 0x2E80 -and $code -le 0xA4CF -and $code -ne 0x303F) -or
+                ($code -ge 0xAC00 -and $code -le 0xD7A3) -or
+                ($code -ge 0xF900 -and $code -le 0xFAFF) -or
+                ($code -ge 0xFE10 -and $code -le 0xFE6F) -or
+                ($code -ge 0xFF01 -and $code -le 0xFF60) -or
+                ($code -ge 0xFFE0 -and $code -le 0xFFE6)) {
+                $width += 2
+            } else {
+                $width += 1
+            }
+        }
+        return $width
+    }
+
+    function Get-ConsoleWindowWidth {
+        try {
+            $width = $Host.UI.RawUI.WindowSize.Width
+            if ($width -gt 0) { return $width }
+        } catch { }
+
+        try {
+            $width = [Console]::WindowWidth
+            if ($width -gt 0) { return $width }
+        } catch { }
+
+        return 80
+    }
+
+    function Limit-ToDisplayWidth {
+        param(
+            [string]$Text,
+            [int]$MaxWidth
+        )
+
+        if ($MaxWidth -le 0) { return "" }
+        if ((Get-DisplayWidth -Text $Text) -le $MaxWidth) { return $Text }
+
+        $suffix = "..."
+        $suffixWidth = Get-DisplayWidth -Text $suffix
+        if ($MaxWidth -le $suffixWidth) { return "." * $MaxWidth }
+
+        $targetWidth = $MaxWidth - $suffixWidth
+        $usedWidth = 0
+        $builder = [System.Text.StringBuilder]::new()
+        foreach ($char in $Text.ToCharArray()) {
+            $charWidth = Get-DisplayWidth -Text ([string]$char)
+            if (($usedWidth + $charWidth) -gt $targetWidth) { break }
+            [void]$builder.Append($char)
+            $usedWidth += $charWidth
+        }
+
+        return $builder.ToString() + $suffix
+    }
+
+    function Pad-ToDisplayWidth {
+        param([string]$Text, [int]$TargetWidth)
+
+        $displayWidth = Get-DisplayWidth -Text $Text
+        $pad = $TargetWidth - $displayWidth
+        if ($pad -gt 0) { return $Text + (' ' * $pad) }
+        return $Text
+    }
+
+    function Test-ConsoleKeyAvailable {
+        try {
+            return [Console]::KeyAvailable
+        } catch {
+            return $false
+        }
+    }
+
+    $allLines = @(" $Title ") + ($Options | ForEach-Object { "  > $_" })
+    $maxWidth = ($allLines | ForEach-Object { Get-DisplayWidth -Text $_ } | Measure-Object -Maximum).Maximum
+
+    try {
+        while ($true) {
+            $windowWidth = Get-ConsoleWindowWidth
+            $maxInnerWidth = [Math]::Max(1, $windowWidth - 3)
+            $desiredWidth = [Math]::Max($maxWidth + 2, 30)
+            $width = [Math]::Min($desiredWidth, $maxInnerWidth)
+
+            [Console]::Clear()
+            $border = "$horizontal" * $width
+            Write-Host "$topLeft$border$topRight" -ForegroundColor Cyan
+            $titleText = Pad-ToDisplayWidth -Text (Limit-ToDisplayWidth -Text " $Title " -MaxWidth $width) -TargetWidth $width
+            Write-Host "$vertical$titleText$vertical" -ForegroundColor Cyan
+            Write-Host "$middleLeft$border$middleRight" -ForegroundColor Cyan
+
+            for ($i = 0; $i -lt $Options.Count; $i++) {
+                $marker = if ($i -eq $selected) { '>' } else { ' ' }
+                $optionText = Limit-ToDisplayWidth -Text "  $marker $($Options[$i])" -MaxWidth $width
+                $text = Pad-ToDisplayWidth -Text $optionText -TargetWidth $width
+                Write-Host "$vertical" -NoNewline -ForegroundColor Cyan
+                if ($i -eq $selected) {
+                    Write-Host $text -NoNewline -ForegroundColor Green
+                } else {
+                    Write-Host $text -NoNewline -ForegroundColor White
+                }
+                Write-Host "$vertical" -ForegroundColor Cyan
+            }
+
+            Write-Host "$bottomLeft$border$bottomRight" -ForegroundColor Cyan
+            Write-Host ""
+            $helpText = Limit-ToDisplayWidth -Text "  Up/Down 选择，Enter 确认，Esc 跳过" -MaxWidth ([Math]::Max(1, $windowWidth - 1))
+            Write-Host $helpText -ForegroundColor DarkGray
+
+            $redraw = $false
+            while (-not $redraw) {
+                if ((Get-ConsoleWindowWidth) -ne $windowWidth) {
+                    $redraw = $true
+                    break
+                }
+
+                if (Test-ConsoleKeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    switch ($key.Key) {
+                        'UpArrow' {
+                            $selected = if ($selected -gt 0) { $selected - 1 } else { $Options.Count - 1 }
+                            $redraw = $true
+                        }
+                        'DownArrow' {
+                            $selected = if ($selected -lt $Options.Count - 1) { $selected + 1 } else { 0 }
+                            $redraw = $true
+                        }
+                        'Enter'  { return $selected }
+                        'Escape' { return -1 }
+                    }
+                } else {
+                    Start-Sleep -Milliseconds 80
+                }
+            }
+        }
+    } finally {
+        [Console]::CursorVisible = $cursorVisible
     }
 }
 
@@ -623,6 +790,28 @@ if (-not $Password) {
     if (-not $Password) { $Password = "__none__" }
     Write-Host ""
 }
+
+# 落位方式：参数未指定时用方向键菜单选择；交互进入时顺带确认删除策略（参数模式不问，默认删除）
+if ($InPlace) { $Mode = 'inplace' }
+if (-not $Mode) {
+    $choice = Show-Menu -Title "选择解压落位方式" -Options @(
+        "解压到 output（保持相对路径，不套同名文件夹）",
+        "就地解压（压缩包所在目录，不套同名文件夹）"
+    )
+    if ($choice -eq -1) { Write-Host "已取消" -ForegroundColor Gray; exit 0 }
+    $Mode = @('output', 'inplace')[$choice]
+
+    if (-not $PSBoundParameters.ContainsKey('KeepFiles')) {
+        $del = Show-Menu -Title "解压成功后如何处理源压缩包" -Options @(
+            "删除（仅删完整成功链的源，失败保留）",
+            "全部保留"
+        )
+        if ($del -eq -1) { Write-Host "已取消" -ForegroundColor Gray; exit 0 }
+        $DeleteFlag = ($del -eq 0)
+    }
+    Write-Host ""
+}
+$InPlace = ($Mode -eq 'inplace')
 
 if ($InPlace) {
     Write-Host "解压 .zip / .7z / .rar / 各类分卷 -> 压缩包所在目录（就地平铺，不套同名文件夹）" -ForegroundColor Yellow
