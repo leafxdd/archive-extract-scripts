@@ -50,6 +50,7 @@
 | `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | 按文件名分类后走 PADIO 或 DORO 管线 | 智能落位 |
 | `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | 逐个手动分类（.mp4 与裸压缩包），改名 F_xx / Y_xx → output0\来源 → output\编号名 | 编号目录 |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | 直接解压到 output（按相对路径，不改名 mp4） | 结构保留 |
+| `custom.ps1` | 自定义（`-Password` 传入，不传则询问） | 1 | 直接解压，默认到 output 按相对路径；`-InPlace` 就地平铺 | 结构保留 / 就地平铺，均不套同名文件夹 |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output | 结构保留 / 扁平化 |
 | `extract.ps1` | 见菜单 | 1–3 | 统一菜单分发到各管线 | 视所选管线而定 |
 
@@ -103,7 +104,7 @@
 
 - **估算进度条**（`Show-ExtractionProgress`）：WinRAR.exe 是 GUI 程序，不会向控制台输出任何进度。引擎在等待解压进程退出期间每 300ms 用 `Write-Progress` 刷新进度条（并行时每路一条）——百分比按「已解出字节 ÷ 源压缩包字节（分卷计全组）」估算、上限钳 99%，并附上最近解出的文件名。在 PowerShell 7 中，进度渲染会临时把 `MaxWidth` 减去 CJK 宽度赤字（避免默认 `Minimal` 单行视图把全角宽度算错、把右 `]` 挤到下一行），并对标签/状态按终端列宽 + CJK 全角宽度自适应截断（优先裁文件名、加省略号）。Windows PowerShell 5.1 没有 `$PSStyle`、只有占用底部保留区的经典进度条，与 CJK 日志叠加会错位重绘且无法压窄，故 5.1 下直接不渲染进度（每个包仍有 `[EXTRACT]` 日志）。内容多为已压缩媒体（接近 store 存储），估算接近真实；进度仅供观察，成败判定仍以退出码 + 空解压防护为准。
 
-- **跨链分卷重组**（`Merge-SplitVolumeGroups`，除 `c291dGhwbHVz.ps1` 外全部脚本内置——direct 管线无隔离目录、天然免疫）：有的批次把内层先切成分卷（zip/7z/rar 各式），再把**每一卷**单独伪装成一个 mp4。阶段 0 的隔离目录会把同组分卷拆散到多个 `output0\` 子目录，下一层从入口卷解压会因找不到后续卷而失败。引擎在下一层扫描前把分散的同组卷聚回入口卷所在目录，并把相关链合并——整组解压成功才删全部外层源，失败则全部保留；入口卷缺失、卷名重复或目录混装其他文件时保守放弃重组并警告。
+- **跨链分卷重组**（`Merge-SplitVolumeGroups`，除 direct 管线的 `c291dGhwbHVz.ps1` 与 `custom.ps1`（无隔离目录、天然免疫）外全部脚本内置）：有的批次把内层先切成分卷（zip/7z/rar 各式），再把**每一卷**单独伪装成一个 mp4。阶段 0 的隔离目录会把同组分卷拆散到多个 `output0\` 子目录，下一层从入口卷解压会因找不到后续卷而失败。引擎在下一层扫描前把分散的同组卷聚回入口卷所在目录，并把相关链合并——整组解压成功才删全部外层源，失败则全部保留；入口卷缺失、卷名重复或目录混装其他文件时保守放弃重组并警告。
 
 - **断点续传**：若上次运行已完成阶段 0、之后才失败，重跑时会扫描仍含压缩包的 `output0\<条目名>\` 目录并作为阶段 0 任务续跑，免去手动恢复已删除源 `.zip` 的麻烦。
 
@@ -111,7 +112,7 @@
 
 ## 密码说明
 
-各脚本按来源在顶部硬编码了密码：`yejiang`、`doro`、`PADIO294`、`c291dGhwbHVz`、`yecgaa`、`FLYYZ`。这些是用于解开第三方资源的固定口令，明文存放属设计取舍。⚠️ 本仓库为公开仓库，上述密码随源码一并公开。
+各脚本按来源在顶部硬编码了密码：`yejiang`、`doro`、`PADIO294`、`c291dGhwbHVz`、`yecgaa`、`FLYYZ`。这些是用于解开第三方资源的固定口令，明文存放属设计取舍。⚠️ 本仓库为公开仓库，上述密码随源码一并公开。例外：`custom.ps1` 不内置密码，用 `-Password` 传入，不传则运行时询问。
 
 新增来源时，复制 `FLYYZ_fixed.ps1`（标准的深度 2 模板：WinRAR-only、智能落位、空解压防护、链式删除），只改 `$Password` 和头部显示名即可。
 
@@ -174,6 +175,7 @@ Drop the `.mp4` / archive files into the script's directory, then run:
 | `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | classified into the PADIO or DORO pipeline | smart |
 | `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | per-file manual classify (mp4 and raw archives), renamed F_xx / Y_xx → output0\source → output\number | numbered dir |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | direct to output (by relative path, no mp4 rename) | structure-preserving |
+| `custom.ps1` | custom (`-Password`, prompts if omitted) | 1 | direct; to output by relative path, or in-place with `-InPlace` | structure-preserving / in-place flatten, never a same-name folder |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output | structure-preserving / flatten |
 | `extract.ps1` | see menu | 1–3 | unified menu dispatching to each pipeline | depends on chosen pipeline |
 
@@ -227,7 +229,7 @@ Every script follows the same mental model:
 
 - **Estimated progress bars** (`Show-ExtractionProgress`): WinRAR.exe is a GUI-subsystem program and never writes progress to the console. While waiting for an extraction process, the engine refreshes a `Write-Progress` bar every 300ms (one per in-flight task) — the percentage is estimated as extracted bytes ÷ source archive bytes (split sets counted whole), capped at 99%, plus the most recently extracted file name. In PowerShell 7, progress rendering temporarily reduces `MaxWidth` by the CJK width deficit (avoiding the default `Minimal` single-line view mismeasuring full-width characters and wrapping the closing `]` onto a second line), while activity and status are clamped to the terminal width with CJK-aware display widths (full-width chars = 2 columns, file name truncated first with an ellipsis). Windows PowerShell 5.1 has no `$PSStyle` and only the classic reserved-region bar, which mis-renders against CJK logs and can't be narrowed, so 5.1 skips progress rendering entirely (the per-archive `[EXTRACT]` line still shows what is extracting). Content is mostly already-compressed media (near-store), so the estimate stays close to reality; progress is display-only — success is still judged solely by exit code + the empty-extraction guard.
 
-- **Cross-chain volume regrouping** (`Merge-SplitVolumeGroups`, built into every script except `c291dGhwbHVz.ps1`, whose direct pipeline has no isolation dirs and is immune): some batches split the inner archive into a multi-volume set (zip/7z/rar) and disguise **each volume** as its own mp4. Stage-0 isolation then scatters the set across multiple `output0\` subdirs and the next layer fails from the entry volume (WinRAR cannot search volumes across directories). Before the next layer's scan, the engine moves scattered volumes of the same group back into the entry volume's directory and merges the involved chains — the whole set of outer sources is deleted only when the regrouped extraction succeeds, and all preserved on failure; missing entry volume, duplicate volume names, or mixed-content dirs make it conservatively skip the group with a warning.
+- **Cross-chain volume regrouping** (`Merge-SplitVolumeGroups`, built into every script except the direct pipelines `c291dGhwbHVz.ps1` and `custom.ps1`, which have no isolation dirs and are immune): some batches split the inner archive into a multi-volume set (zip/7z/rar) and disguise **each volume** as its own mp4. Stage-0 isolation then scatters the set across multiple `output0\` subdirs and the next layer fails from the entry volume (WinRAR cannot search volumes across directories). Before the next layer's scan, the engine moves scattered volumes of the same group back into the entry volume's directory and merges the involved chains — the whole set of outer sources is deleted only when the regrouped extraction succeeds, and all preserved on failure; missing entry volume, duplicate volume names, or mixed-content dirs make it conservatively skip the group with a warning.
 
 - **Resume**: if a prior run finished stage 0 and only failed later, a rerun scans `output0\<entry-name>\` dirs that still contain archives and resumes them as stage-0 jobs — no need to manually restore already-deleted source `.zip` files.
 
@@ -235,7 +237,7 @@ Every script follows the same mental model:
 
 ## Passwords
 
-Passwords are hardcoded per source at the top of each script: `yejiang`, `doro`, `PADIO294`, `c291dGhwbHVz`, `yecgaa`, `FLYYZ`. These are fixed credentials for unlocking third-party resources; plaintext storage is a deliberate trade-off. ⚠️ This is a public repository, so the passwords above are published along with the source.
+Passwords are hardcoded per source at the top of each script: `yejiang`, `doro`, `PADIO294`, `c291dGhwbHVz`, `yecgaa`, `FLYYZ`. These are fixed credentials for unlocking third-party resources; plaintext storage is a deliberate trade-off. ⚠️ This is a public repository, so the passwords above are published along with the source. Exception: `custom.ps1` has no built-in password — pass `-Password`, or it prompts at run time.
 
 To add a new source, copy `FLYYZ_fixed.ps1` (the canonical depth-2 template: WinRAR-only, smart placement, empty-guard, chain-scoped deletion) and change only `$Password` and the display name in the header.
 
