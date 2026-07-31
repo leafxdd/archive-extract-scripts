@@ -50,7 +50,7 @@
 | `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | 按文件名分类后走 PADIO 或 DORO 管线 | 智能落位 |
 | `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | 逐个手动分类（.mp4 与裸压缩包），改名 F_xx / Y_xx → output0\来源 → output\编号名 | 编号目录 |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | 直接解压到 output（按相对路径，不改名 mp4） | 结构保留 |
-| `custom.ps1` | 自定义（`-Password` 传入，不传则询问） | 1 | 直接解压，默认到 output 按相对路径；`-InPlace` 就地平铺 | 结构保留 / 就地平铺，均不套同名文件夹 |
+| `custom.ps1` | 自定义（运行时输入，或 `-Password` 传入） | 1 | 直接解压；落位与删除策略用方向键菜单选（参数 `-Mode output/inplace`、`-KeepFiles` 可跳过交互） | 结构保留到 output / 就地平铺，均不套同名文件夹 |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output | 结构保留 / 扁平化 |
 | `extract.ps1` | 见菜单 | 1–3 | 统一菜单分发到各管线 | 视所选管线而定 |
 
@@ -175,7 +175,7 @@ Drop the `.mp4` / archive files into the script's directory, then run:
 | `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | classified into the PADIO or DORO pipeline | smart |
 | `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | per-file manual classify (mp4 and raw archives), renamed F_xx / Y_xx → output0\source → output\number | numbered dir |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | direct to output (by relative path, no mp4 rename) | structure-preserving |
-| `custom.ps1` | custom (`-Password`, prompts if omitted) | 1 | direct; to output by relative path, or in-place with `-InPlace` | structure-preserving / in-place flatten, never a same-name folder |
+| `custom.ps1` | custom (typed at run time, or `-Password`) | 1 | direct; placement + deletion chosen via arrow-key menus (bypass with `-Mode output/inplace`, `-KeepFiles`) | structure-preserving / in-place flatten, never a same-name folder |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output | structure-preserving / flatten |
 | `extract.ps1` | see menu | 1–3 | unified menu dispatching to each pipeline | depends on chosen pipeline |
 
