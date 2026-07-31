@@ -1,0 +1,682 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    自定义密码直解脚本（全 WinRAR 版）
+.DESCRIPTION
+    查找并解压 .zip / .z01 / .7z / .7z.001 / .rar / 各类分卷，单层管线，密码用 -Password 指定，
+    不传则运行时询问。默认解到 output\<相对路径>\，加 -InPlace 则就地平铺到压缩包所在目录。
+    两种模式都不套压缩包同名文件夹：每个入口先解到隔离临时目录（带解压校验），成功后把内容
+    并入目标目录，冲突自动改名，绝不覆盖；只有该入口解压成功后才删除其源文件。
+.NOTES
+    全部解压均使用 WinRAR，不再依赖 7-Zip。
+    退出码 0 但未解出任何内容（头加密 7z 遇错误密码的典型表现）一律按失败处理，避免误删。
+    -Parallel N 可让最多 N 个 WinRAR 同时解压（默认 1 = 串行）；落位与删除始终串行。
+    SSD 建议 2-4，机械硬盘建议保持 1（并行寻道反而更慢）。
+#>
+
+param(
+    [string]$WorkDir = $PSScriptRoot,
+    [string]$Password = "",
+    [switch]$InPlace = $false,
+    [switch]$KeepFiles = $false,
+    [int]$Parallel = 1
+)
+
+# 规范化 WorkDir（避免通配符/相对路径导致的 Get-ChildItem 过滤异常）
+try {
+    $WorkDir = (Get-Item -LiteralPath $WorkDir -ErrorAction Stop).FullName
+} catch {
+    Write-Host "错误: WorkDir 不存在或不可访问: $WorkDir" -ForegroundColor Red
+    Read-Host "按回车键退出"
+    exit 1
+}
+
+# ==================== 初始化 ====================
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$PSDefaultParameterValues['*:Encoding'] = 'utf8'
+
+$WinRarExe = Join-Path $env:ProgramFiles "WinRAR\WinRAR.exe"
+$DeleteFlag = -not $KeepFiles
+$Output = Join-Path $WorkDir "output"
+
+# ==================== 基础工具函数 ====================
+function New-DirectoryIfMissing {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        [System.IO.Directory]::CreateDirectory($Path) | Out-Null
+    }
+}
+
+function Get-NormalizedPath {
+    param([Parameter(Mandatory)][string]$Path)
+    try { return ([System.IO.Path]::GetFullPath($Path)).TrimEnd('\', '/') }
+    catch { return $Path.TrimEnd('\', '/') }
+}
+
+function Test-IsUnderPath {
+    param(
+        [Parameter(Mandatory)][string]$ChildPath,
+        [Parameter(Mandatory)][string]$ParentPath
+    )
+    $child = Get-NormalizedPath $ChildPath
+    $parent = Get-NormalizedPath $ParentPath
+    return ($child -ieq $parent) -or ($child.StartsWith($parent + '\', [System.StringComparison]::OrdinalIgnoreCase))
+}
+
+function Get-RelativeDirectory {
+    param(
+        [Parameter(Mandatory)][string]$RootDir,
+        [Parameter(Mandatory)][string]$ChildDir
+    )
+    $root = Get-NormalizedPath $RootDir
+    $child = Get-NormalizedPath $ChildDir
+    if ($child -ieq $root) { return "" }
+    if ($child.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $child.Substring($root.Length + 1).Trim('\')
+    }
+    return ""
+}
+
+function Get-SafeFolderName {
+    param([Parameter(Mandatory)][string]$Name)
+    $safe = $Name -replace '[<>:"/\\|?*\x00-\x1F]', '_'
+    $safe = $safe.Trim().TrimEnd('.', ' ')
+    if ([string]::IsNullOrWhiteSpace($safe)) { return "archive" }
+    return $safe
+}
+
+function Get-UniqueDirectoryPath {
+    param([Parameter(Mandatory)][string]$DirectoryPath)
+    if (-not (Test-Path -LiteralPath $DirectoryPath)) { return $DirectoryPath }
+    $item = Get-Item -LiteralPath $DirectoryPath -Force -ErrorAction SilentlyContinue
+    if ($item -is [System.IO.DirectoryInfo]) {
+        $children = @(Get-ChildItem -LiteralPath $DirectoryPath -Force -ErrorAction SilentlyContinue)
+        if ($children.Count -eq 0) { return $DirectoryPath }
+    }
+    $parent = Split-Path -Parent $DirectoryPath
+    $leaf = Split-Path -Leaf $DirectoryPath
+    for ($i = 2; $i -lt 10000; $i++) {
+        $candidate = Join-Path $parent ("{0}__{1}" -f $leaf, $i)
+        if (-not (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    throw "无法为目录生成唯一名称: $DirectoryPath"
+}
+
+function Move-ExistingPathAside {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    $parent = if ($item -is [System.IO.DirectoryInfo]) { $item.Parent.FullName } else { $item.DirectoryName }
+    $leaf = $item.Name
+    $stem = if ($item -is [System.IO.DirectoryInfo]) { $leaf } else { [System.IO.Path]::GetFileNameWithoutExtension($leaf) }
+    $ext = if ($item -is [System.IO.DirectoryInfo]) { "" } else { [System.IO.Path]::GetExtension($leaf) }
+    for ($i = 2; $i -lt 10000; $i++) {
+        $newLeaf = if ($item -is [System.IO.DirectoryInfo]) { "{0}__existing_{1}" -f $stem, $i } else { "{0}__existing_{1}{2}" -f $stem, $i, $ext }
+        $candidate = Join-Path $parent $newLeaf
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            Move-Item -LiteralPath $item.FullName -Destination $candidate -ErrorAction Stop
+            Write-Host "  [RENAME] 目标冲突，已改名: $leaf -> $newLeaf" -ForegroundColor Yellow
+            return $candidate
+        }
+    }
+    throw "无法为冲突项生成唯一名称: $Path"
+}
+
+function Get-EntryLabel {
+    param([Parameter(Mandatory)][pscustomobject]$Entry)
+    switch ($Entry.Type) {
+        'zip-z'    { return 'zip分卷(z01)' }
+        'zip-z01'  { return 'zip分卷(z01入口)' }
+        'zip-001'  { return 'zip分卷(001)' }
+        '7z-001'   { return '7z分卷' }
+        'rar-part' { return 'rar分卷(part1)' }
+        'rar-r00'  { return 'rar分卷(r00)' }
+        default    { return $Entry.Type }
+    }
+}
+
+# ==================== 压缩包入口检测 ====================
+# 剪枝枚举：递归列出 RootDir 下所有文件；位于 ExcludeDirs 内的目录整棵跳过（不进入）。
+# 与"全量枚举后逐文件过滤"产出相同集合，但被排除子树（如积累大量产物的 output\）完全不被遍历。
+function Get-FilesWithPrunedDirs {
+    param(
+        [Parameter(Mandatory)][string]$RootDir,
+        [string[]]$ExcludeDirs = @()
+    )
+
+    $excludeNorm = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ex in $ExcludeDirs) {
+        if ($ex) { [void]$excludeNorm.Add((Get-NormalizedPath $ex)) }
+    }
+
+    if ($excludeNorm.Count -eq 0) {
+        return @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force -ErrorAction SilentlyContinue)
+    }
+
+    $files = New-Object 'System.Collections.Generic.List[object]'
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    $queue.Enqueue($RootDir)
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+            if ($item.PSIsContainer) {
+                # reparse point（junction/符号链接）不进入：防循环，与 pwsh7 -Recurse 默认行为一致
+                if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                if (-not $excludeNorm.Contains((Get-NormalizedPath -Path $item.FullName))) { $queue.Enqueue($item.FullName) }
+            } else {
+                $files.Add($item)
+            }
+        }
+    }
+    return $files.ToArray()
+}
+
+function Get-ArchiveEntrypoints {
+    param(
+        [Parameter(Mandatory)][string]$RootDir,
+        [string[]]$ExcludeDirs = @()
+    )
+
+    $allFiles = @(Get-FilesWithPrunedDirs -RootDir $RootDir -ExcludeDirs $ExcludeDirs)
+    if ($allFiles.Count -eq 0) { return @() }
+
+    $entries = New-Object 'System.Collections.Generic.List[object]'
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($file in $allFiles) {
+        $name = $file.Name
+        $full = $file.FullName
+
+        if ($file.Extension -ieq '.rar') {
+            if ($name -match '^(?<stem>.+?)\.part(?<part>\d+)\.rar$') {
+                $partNum = 0
+                [void][int]::TryParse($Matches.part, [ref]$partNum)
+                if ($partNum -ne 1) { continue }
+                if ($seen.Add($full)) { $entries.Add([pscustomobject]@{ Path = $full; Type = 'rar-part'; Dir = $file.DirectoryName; Base = $Matches.stem }) }
+                continue
+            }
+            $r00 = Join-Path $file.DirectoryName ($file.BaseName + '.r00')
+            $type = if (Test-Path -LiteralPath $r00) { 'rar-r00' } else { 'rar' }
+            if ($seen.Add($full)) { $entries.Add([pscustomobject]@{ Path = $full; Type = $type; Dir = $file.DirectoryName; Base = $file.BaseName }) }
+            continue
+        }
+
+        if ($file.Extension -ieq '.zip' -or $file.Extension -ieq '.7z') {
+            $isZipSplitZ = $false
+            if ($file.Extension -ieq '.zip') {
+                $z01 = Join-Path $file.DirectoryName ($file.BaseName + '.z01')
+                $isZipSplitZ = Test-Path -LiteralPath $z01
+            }
+            $type = if ($isZipSplitZ) { 'zip-z' } else { $file.Extension.TrimStart('.') }
+            if ($seen.Add($full)) { $entries.Add([pscustomobject]@{ Path = $full; Type = $type; Dir = $file.DirectoryName; Base = $file.BaseName }) }
+            continue
+        }
+
+        if ($name -match '^(?<stem>.+?)\.(?<fmt>7z|zip)\.(?<part>\d+)$') {
+            $partNum = 0
+            [void][int]::TryParse($Matches.part, [ref]$partNum)
+            if ($partNum -ne 1) { continue }
+            $fmt = $Matches.fmt.ToLowerInvariant()
+            $type = "$fmt-001"
+            if ($seen.Add($full)) { $entries.Add([pscustomobject]@{ Path = $full; Type = $type; Dir = $file.DirectoryName; Base = $Matches.stem }) }
+            continue
+        }
+
+        if ($name -match '^(?<stem>.+?)\.z(?<part>\d+)$') {
+            $partNum = 0
+            [void][int]::TryParse($Matches.part, [ref]$partNum)
+            if ($partNum -ne 1) { continue }
+            $zipCandidate = Join-Path $file.DirectoryName ($Matches.stem + '.zip')
+            if (Test-Path -LiteralPath $zipCandidate) {
+                if ($seen.Add($zipCandidate)) { $entries.Add([pscustomobject]@{ Path = $zipCandidate; Type = 'zip-z'; Dir = $file.DirectoryName; Base = $Matches.stem }) }
+            } else {
+                if ($seen.Add($full)) { $entries.Add([pscustomobject]@{ Path = $full; Type = 'zip-z01'; Dir = $file.DirectoryName; Base = $Matches.stem }) }
+            }
+            continue
+        }
+    }
+
+    return $entries.ToArray()
+}
+
+function Remove-ArchiveGroup {
+    param([Parameter(Mandatory)][pscustomobject]$Entry)
+    try {
+        switch -Regex ($Entry.Type) {
+            '^zip-z$' {
+                $dir = $Entry.Dir; $base = [regex]::Escape($Entry.Base)
+                Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^$base\.z\d+$" } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                Remove-Item -LiteralPath $Entry.Path -Force -ErrorAction SilentlyContinue
+            }
+            '^zip-z01$' {
+                $dir = $Entry.Dir; $base = [regex]::Escape($Entry.Base)
+                Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^$base\.z\d+$" } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                $zipPath = Join-Path $dir ($Entry.Base + '.zip')
+                if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue }
+                if (Test-Path -LiteralPath $Entry.Path) { Remove-Item -LiteralPath $Entry.Path -Force -ErrorAction SilentlyContinue }
+            }
+            '^(zip|7z)-001$' {
+                $dir = $Entry.Dir; $stemEsc = [regex]::Escape($Entry.Base); $fmt = ($Entry.Type -split '-')[0]
+                Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^$stemEsc\.$fmt\.\d+$" } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+            }
+            '^rar-part$' {
+                $dir = $Entry.Dir; $stemEsc = [regex]::Escape($Entry.Base)
+                Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^$stemEsc\.part\d+\.rar$" } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+            }
+            '^rar-r00$' {
+                $dir = $Entry.Dir; $stemEsc = [regex]::Escape($Entry.Base)
+                Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "^$stemEsc\.r\d\d$" } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+                $rarPath = Join-Path $dir ($Entry.Base + '.rar')
+                if (Test-Path -LiteralPath $rarPath) { Remove-Item -LiteralPath $rarPath -Force -ErrorAction SilentlyContinue }
+            }
+            default {
+                Remove-Item -LiteralPath $Entry.Path -Force -ErrorAction SilentlyContinue
+            }
+        }
+        return $true
+    } catch {
+        Write-Host "  [WARN] 删除源压缩包失败: $_" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+# ==================== 解压包装（全部使用 WinRAR）====================
+# 启动一个 WinRAR 解压进程（不等待）。返回任务句柄，由 Complete-WinRARExtract 收割。
+# WinRAR.exe 是 GUI 程序，必须等进程退出才能拿到真实退出码；-or = 同名自动改名兜底；-inul = 禁错误弹窗，防无人值守卡死。
+function Start-WinRARExtract {
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [Parameter(Mandatory)][string]$TargetDir,
+        [Parameter(Mandatory)][string]$ArchiveKey
+    )
+
+    New-DirectoryIfMissing -Path $TargetDir
+    $proc = Start-Process -FilePath $WinRarExe -ArgumentList @(
+        'x',
+        "-p$ArchiveKey",
+        '-ibck',
+        '-inul',
+        '-y',
+        '-or',
+        "`"$ArchivePath`"",
+        "`"$TargetDir\`""
+    ) -PassThru -NoNewWindow
+
+    # 5.1 下 Start-Process -PassThru 的进程对象若不先取一次句柄，退出后 .ExitCode 会变 $null
+    # （$null -ne 0 判真 → 误报解压失败、放弃删源）。读一次 .Handle 强制保留内核句柄，
+    # 使 WaitForExit()/ExitCode 在 5.1 与 7 下都可靠。
+    try { $null = $proc.Handle } catch { }
+
+    return [pscustomobject]@{ Proc = $proc; ArchivePath = $ArchivePath; TargetDir = $TargetDir }
+}
+
+# 等待解压进程退出并校验结果（退出码 + 空解压防护）。
+function Complete-WinRARExtract {
+    param([Parameter(Mandatory)][pscustomobject]$ExtractJob)
+
+    $proc = $ExtractJob.Proc
+    if ($null -eq $proc) { return $false }
+    $proc.WaitForExit()
+
+    if ($proc.ExitCode -ne 0) {
+        # 数据加密档退出码可靠：7z 档=3，zip 档=10，rar 档=非 0
+        return $false
+    }
+
+    # 头加密 7z（-mhe=on）遇错误密码时 WinRAR 仍返回退出码 0 却什么都不解，
+    # 单看退出码会误判成功并误删源文件。故追加校验：必须真的解出了内容。
+    # 调用方传入的 TargetDir 是新建的隔离空目录，目录内任何条目都来自本次解压。
+    $extracted = @(Get-ChildItem -LiteralPath $ExtractJob.TargetDir -Force -ErrorAction SilentlyContinue)
+    if ($extracted.Count -eq 0) {
+        Write-Host "  [FAIL] 退出码 0 但未解出任何文件（疑似密码错误或头加密包无法读取）: $(Split-Path -Leaf $ExtractJob.ArchivePath)" -ForegroundColor Red
+        return $false
+    }
+
+    return $true
+}
+
+# 源压缩包总字节数（分卷计全组，分组模式与 Remove-ArchiveGroup 一致），仅用于进度估算。
+function Get-ArchiveGroupBytes {
+    param([Parameter(Mandatory)][pscustomobject]$Entry)
+
+    $total = [long]0
+    try {
+        $groupPattern = switch -Regex ($Entry.Type) {
+            '^(zip-z|zip-z01)$' { '^{0}\.z\d+$' -f [regex]::Escape($Entry.Base) }
+            '^(zip|7z)-001$'    { '^{0}\.{1}\.\d+$' -f [regex]::Escape($Entry.Base), (($Entry.Type -split '-')[0]) }
+            '^rar-part$'        { '^{0}\.part\d+\.rar$' -f [regex]::Escape($Entry.Base) }
+            '^rar-r00$'         { '^{0}\.r\d\d$' -f [regex]::Escape($Entry.Base) }
+            default             { $null }
+        }
+        if ($groupPattern) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $Entry.Dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $groupPattern })) { $total += $f.Length }
+        }
+        # 主卷不在组模式内时单独计入（zip-z 的 .zip 主卷、rar-r00 的 .rar 主卷、所有单文件档）
+        if ((-not $groupPattern -or (Split-Path -Leaf $Entry.Path) -notmatch $groupPattern) -and (Test-Path -LiteralPath $Entry.Path)) {
+            $total += (Get-Item -LiteralPath $Entry.Path -Force -ErrorAction SilentlyContinue).Length
+        }
+    } catch { }
+    return $total
+}
+
+# 字符串在终端的显示宽度：CJK/全角字符按 2 列计，其余按 1 列。
+# Write-Progress（PS7 默认 Minimal 单行视图）按 .NET 字符数布局，会低估全角宽度、导致进度条换行错乱，
+# 故需按真实显示宽度截断文本。
+function Get-DisplayWidth {
+    param([string]$Text)
+    if (-not $Text) { return 0 }
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $c = [int]$ch
+        if (($c -ge 0x1100 -and $c -le 0x115F) -or ($c -ge 0x2E80 -and $c -le 0x303E) -or
+            ($c -ge 0x3041 -and $c -le 0x33FF) -or ($c -ge 0x3400 -and $c -le 0x4DBF) -or
+            ($c -ge 0x4E00 -and $c -le 0x9FFF) -or ($c -ge 0xA000 -and $c -le 0xA4CF) -or
+            ($c -ge 0xAC00 -and $c -le 0xD7A3) -or ($c -ge 0xF900 -and $c -le 0xFAFF) -or
+            ($c -ge 0xFE30 -and $c -le 0xFE4F) -or ($c -ge 0xFF00 -and $c -le 0xFF60) -or
+            ($c -ge 0xFFE0 -and $c -le 0xFFE6)) { $w += 2 } else { $w += 1 }
+    }
+    return $w
+}
+
+# 按显示宽度截断字符串，超出部分以省略号 … 收尾（… 计 1 列）。
+function Limit-DisplayWidth {
+    param([string]$Text, [int]$MaxWidth)
+    if (-not $Text -or $MaxWidth -le 0) { return '' }
+    if ((Get-DisplayWidth $Text) -le $MaxWidth) { return $Text }
+    $sb = [System.Text.StringBuilder]::new()
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $cw = Get-DisplayWidth ([string]$ch)
+        if ($w + $cw -gt $MaxWidth - 1) { break }
+        [void]$sb.Append($ch)
+        $w += $cw
+    }
+    return $sb.ToString() + [char]0x2026
+}
+
+# 进度条输出：PS7 下临时把 MaxWidth 设为调用方算好的补偿值（抵消 CJK 宽度赤字），
+# 保持 Minimal 单行视图（不用 Classic 以免产生保留区块空白、顶掉日志）。
+# Windows PowerShell 5.1 没有 $PSStyle，只有占用底部保留区的经典进度条——它与 CJK 全角日志
+# 叠加时会错位重绘（字符重影、日志被顶掉），又无法像 PS7 那样压窄 MaxWidth 规避。进度仅为估算
+# 显示、不参与成败判定，故 5.1 下整体不渲染进度，靠每个包的 [EXTRACT] 日志即可。
+function Write-ClassicProgress {
+    param(
+        [Parameter(Mandatory)][int]$Id,
+        [Parameter(Mandatory)][string]$Activity,
+        [string]$Status = '',
+        [int]$PercentComplete = 0,
+        [switch]$Completed,
+        [int]$MaxWidth = 120
+    )
+
+    if ($null -eq $PSStyle -or $null -eq $PSStyle.Progress) { return }
+
+    $oldMaxWidth = $PSStyle.Progress.MaxWidth
+    try {
+        $PSStyle.Progress.MaxWidth = [Math]::Max(18, $MaxWidth)
+        if ($Completed) {
+            Write-Progress -Id $Id -Activity $Activity -Completed
+        } else {
+            Write-Progress -Id $Id -Activity $Activity -Status $Status -PercentComplete $PercentComplete
+        }
+    } finally {
+        $PSStyle.Progress.MaxWidth = $oldMaxWidth
+    }
+}
+
+# 解压进度（仅估算显示）：已解出字节 ÷ 源压缩包字节。本仓库内容多为已压缩媒体（接近 store 存储），
+# 估算接近真实；压缩比偏离 1 时仅供参考，上限钳 99%。成败判定与本函数无关，一律以退出码 + 空解压防护为准。
+# "当前文件"取目标目录里创建时间最新的文件——WinRAR 解压完成会把修改时间恢复为档内时间戳，
+# 创建时间才反映真实解压时刻。
+# PS7 Minimal 视图按 .NET 字符数为状态栏补空格，低估 CJK 全角宽度后把右方括号挤到下一行。
+# 修复方式：保留 Minimal（不用 Classic 以免产生保留区块空白），但把 MaxWidth 减去
+# activity+status 的 CJK 宽度赤字（显示宽度 − 字符数），使实际渲染宽度回落到窗口列宽以内。
+function Show-ExtractionProgress {
+    param([object[]]$InFlightItems = @())
+
+    # 5.1 渲染不了单行进度（见 Write-ClassicProgress）：直接跳过，省去每 300ms 的无谓目录枚举
+    if ($null -eq $PSStyle -or $null -eq $PSStyle.Progress) { return }
+
+    $cols = 120
+    try { $ww = $Host.UI.RawUI.WindowSize.Width; if ($ww -gt 0) { $cols = $ww } } catch { }
+    $budget = [Math]::Max(40, [Math]::Min($cols, 120) - 1)
+
+    foreach ($item in $InFlightItems) {
+        $done = [long]0
+        $latest = $null
+        $latestTime = [datetime]::MinValue
+        try {
+            $dirInfo = [System.IO.DirectoryInfo]::new($item.ExtractJob.TargetDir)
+            foreach ($f in $dirInfo.EnumerateFiles('*', [System.IO.SearchOption]::AllDirectories)) {
+                $done += $f.Length
+                if ($f.CreationTimeUtc -gt $latestTime) { $latestTime = $f.CreationTimeUtc; $latest = $f.Name }
+            }
+        } catch { }
+        $pct = if ($item.TotalBytes -gt 0) { [Math]::Min(99, [int](100 * $done / $item.TotalBytes)) } else { 0 }
+
+        $activity = Limit-DisplayWidth -Text $item.Label -MaxWidth ([Math]::Max(16, [int]($budget * 0.5)))
+        $head = "约 {0}%（{1:N1} / {2:N1} MB）" -f $pct, ($done / 1MB), ($item.TotalBytes / 1MB)
+        $statusRoom = [Math]::Max(8, $budget - (Get-DisplayWidth $activity) - 3)
+        $status = $head
+        if ($latest) {
+            $nameRoom = $statusRoom - (Get-DisplayWidth $head) - 3
+            if ($nameRoom -ge 4) { $status = $head + ' · ' + (Limit-DisplayWidth -Text $latest -MaxWidth $nameRoom) }
+        }
+        $status = Limit-DisplayWidth -Text $status -MaxWidth $statusRoom
+
+        # PS7 MaxWidth 补偿：deficit = 文本真实显示宽度 − .NET 字符数（即全角字被多占的列数）
+        $deficit = ((Get-DisplayWidth $activity) - $activity.Length) + ((Get-DisplayWidth $status) - $status.Length)
+        $maxWidth = [Math]::Max(18, $cols - $deficit - 2)
+        Write-ClassicProgress -Id $item.ProgressId -Activity $activity -Status $status -PercentComplete $pct -MaxWidth $maxWidth
+    }
+}
+
+# 收割在飞队列的队头任务：等待其进程退出（期间每 300ms 刷新全部在飞任务的进度条）并校验结果。
+function Complete-OldestExtraction {
+    param([Parameter(Mandatory)][System.Collections.Generic.Queue[object]]$InFlight)
+
+    $oldest = $InFlight.Peek()
+    $proc = $oldest.ExtractJob.Proc
+    while ($null -ne $proc -and -not $proc.WaitForExit(300)) {
+        Show-ExtractionProgress -InFlightItems $InFlight.ToArray()
+    }
+    [void]$InFlight.Dequeue()
+    Write-ClassicProgress -Id $oldest.ProgressId -Activity $oldest.Label -Completed
+    $ok = Complete-WinRARExtract -ExtractJob $oldest.ExtractJob
+    return [pscustomobject]@{ Task = $oldest.Task; Success = $ok }
+}
+
+# 批量解压调度：窗口内最多 ThrottleLimit 个 WinRAR 并发，结果严格按提交顺序收割。
+# ThrottleLimit=1 时退化为"启动→等待→下一个"，与逐个同步解压完全等价。
+# 等待期间以 Write-Progress 显示各在飞任务的估算进度（百分比 + 当前解压文件）。
+# 任务对象需含 Entry / TargetDir / ArchiveKey（TargetDir 必须是调用方预创建的唯一隔离目录），
+# 返回 [{ Task; Success }]，顺序与输入一致。所有移动/删除等落位操作由调用方在收割后串行执行。
+function Invoke-ExtractionBatch {
+    param(
+        [object[]]$Tasks = @(),
+        [int]$ThrottleLimit = 1
+    )
+
+    if ($Tasks.Count -eq 0) { return @() }
+    $limit = [Math]::Max(1, $ThrottleLimit)
+    $results = New-Object 'System.Collections.Generic.List[object]'
+    $inFlight = New-Object 'System.Collections.Generic.Queue[object]'
+    $submitted = 0
+
+    foreach ($task in $Tasks) {
+        while ($inFlight.Count -ge $limit) {
+            $results.Add((Complete-OldestExtraction -InFlight $inFlight))
+        }
+        $submitted++
+        Write-Host "[EXTRACT] ($(Get-EntryLabel -Entry $task.Entry)) $(Split-Path -Leaf $task.Entry.Path) -> $($task.TargetDir)" -ForegroundColor Yellow
+        $extractJob = Start-WinRARExtract -ArchivePath $task.Entry.Path -TargetDir $task.TargetDir -ArchiveKey $task.ArchiveKey
+        $label = "解压 [{0}/{1}] {2}" -f $submitted, $Tasks.Count, (Split-Path -Leaf $task.Entry.Path)
+        $totalBytes = Get-ArchiveGroupBytes -Entry $task.Entry
+        $inFlight.Enqueue([pscustomobject]@{
+            Task       = $task
+            ExtractJob = $extractJob
+            ProgressId = $submitted
+            Label      = $label
+            TotalBytes = $totalBytes
+        })
+    }
+    while ($inFlight.Count -gt 0) {
+        $results.Add((Complete-OldestExtraction -InFlight $inFlight))
+    }
+
+    return $results.ToArray()
+}
+
+# 落位（串行）：把隔离临时目录的全部内容移入目标目录，条目冲突时把既有项改名让位。
+function Move-ExtractedContentIntoDir {
+    param(
+        [Parameter(Mandatory)][string]$TmpDir,
+        [Parameter(Mandatory)][string]$TargetDir
+    )
+
+    New-DirectoryIfMissing -Path $TargetDir
+    foreach ($item in @(Get-ChildItem -LiteralPath $TmpDir -Force -ErrorAction SilentlyContinue)) {
+        $dest = Join-Path $TargetDir $item.Name
+        if (Test-Path -LiteralPath $dest) { [void](Move-ExistingPathAside -Path $dest) }
+        Move-Item -LiteralPath $item.FullName -Destination $dest -ErrorAction Stop
+    }
+    Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 解压失败的隔离临时目录：空则删除，有残留则保留供排查。
+function Remove-FailedExtractionTemp {
+    param([Parameter(Mandatory)][string]$TmpDir)
+
+    if (-not (Test-Path -LiteralPath $TmpDir)) { return }
+    $leftover = @(Get-ChildItem -LiteralPath $TmpDir -Force -ErrorAction SilentlyContinue)
+    if ($leftover.Count -eq 0) { Remove-Item -LiteralPath $TmpDir -Force -ErrorAction SilentlyContinue }
+    else { Write-Host "  [KEEP] 解压失败，保留临时目录: $(Split-Path -Leaf $TmpDir)" -ForegroundColor Yellow }
+}
+
+function Remove-EmptyDirs {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [string[]]$ProtectDirs = @()
+    )
+
+    $protectNorm = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $ProtectDirs) {
+        if ($p) { [void]$protectNorm.Add((Get-NormalizedPath $p)) }
+    }
+
+    # 收集时即跳过受保护子树与 reparse point，不再全量枚举后过滤
+    $allDirs = New-Object 'System.Collections.Generic.List[object]'
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    $queue.Enqueue($Root)
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        foreach ($item in @(Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($protectNorm.Contains((Get-NormalizedPath -Path $item.FullName))) { continue }
+            $allDirs.Add($item.FullName)
+            $queue.Enqueue($item.FullName)
+        }
+    }
+
+    # 从深到浅删除：子目录删空后父目录才会显空
+    $sorted = @($allDirs.ToArray() | Sort-Object { $_.Split('\').Count } -Descending)
+
+    $count = 0
+    foreach ($dir in $sorted) {
+        $isEmpty = $false
+        # 判空取首项短路即可；枚举器必须及时释放，否则目录句柄会挡住随后的删除
+        $enum = $null
+        try {
+            $enum = [System.IO.Directory]::EnumerateFileSystemEntries($dir).GetEnumerator()
+            $isEmpty = -not $enum.MoveNext()
+        } catch {
+        } finally {
+            if ($null -ne $enum) { $enum.Dispose() }
+        }
+        if ($isEmpty) {
+            try { Remove-Item -LiteralPath $dir -Force -ErrorAction Stop; $count++ } catch { }
+        }
+    }
+    if ($count -gt 0) { Write-Host "  [OK] 清理了 $count 个空文件夹" -ForegroundColor Green }
+}
+
+# ==================== 主流程 ====================
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "自定义密码直解脚本（WinRAR）" -ForegroundColor Cyan
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host ""
+
+if (-not (Test-Path -LiteralPath $WinRarExe)) {
+    Write-Host "错误: 未找到 WinRAR" -ForegroundColor Red
+    Write-Host "路径: $WinRarExe" -ForegroundColor Red
+    Read-Host "按回车键退出"
+    exit 1
+}
+Write-Host "[OK] WinRAR: $WinRarExe" -ForegroundColor Green
+if ($Parallel -gt 1) { Write-Host "并行度: $Parallel" -ForegroundColor Gray }
+Write-Host ""
+
+if (-not $Password) {
+    $Password = Read-Host "请输入解压密码（无密码直接回车）"
+    # WinRAR 对未加密压缩包会忽略密码参数；加密包遇占位密码则按失败保源处理
+    if (-not $Password) { $Password = "__none__" }
+    Write-Host ""
+}
+
+if ($InPlace) {
+    Write-Host "解压 .zip / .7z / .rar / 各类分卷 -> 压缩包所在目录（就地平铺，不套同名文件夹）" -ForegroundColor Yellow
+} else {
+    New-DirectoryIfMissing -Path $Output
+    Write-Host "解压 .zip / .7z / .rar / 各类分卷 -> output（保持相对路径，不套同名文件夹）" -ForegroundColor Yellow
+}
+Write-Host "----------------------------------------"
+$entries = @(Get-ArchiveEntrypoints -RootDir $WorkDir -ExcludeDirs @($Output))
+if ($entries.Count -eq 0) {
+    Write-Host "未发现可解压的压缩包" -ForegroundColor Gray
+} else {
+    # 收集任务：每个入口预创建隔离临时目录 .__unpack_<名>（串行预分配）；就地模式目标为压缩包所在目录
+    $tasks = @()
+    foreach ($entry in $entries) {
+        $targetDir = if ($InPlace) {
+            $entry.Dir
+        } else {
+            $relDir = Get-RelativeDirectory -RootDir $WorkDir -ChildDir $entry.Dir
+            if ($relDir) { Join-Path $Output $relDir } else { $Output }
+        }
+        New-DirectoryIfMissing -Path $targetDir
+        $tmp = Get-UniqueDirectoryPath -DirectoryPath (Join-Path $targetDir (".__unpack_" + (Get-SafeFolderName -Name $entry.Base)))
+        New-DirectoryIfMissing -Path $tmp
+        $tasks += [pscustomobject]@{ Entry = $entry; TargetDir = $tmp; ArchiveKey = $Password; FinalDir = $targetDir }
+    }
+
+    foreach ($r in @(Invoke-ExtractionBatch -Tasks $tasks -ThrottleLimit $Parallel)) {
+        $leaf = Split-Path -Leaf $r.Task.Entry.Path
+        if ($r.Success) {
+            Move-ExtractedContentIntoDir -TmpDir $r.Task.TargetDir -TargetDir $r.Task.FinalDir
+            Write-Host "  [OK] 成功: $leaf" -ForegroundColor Green
+            if ($DeleteFlag) {
+                if (Remove-ArchiveGroup -Entry $r.Task.Entry) { Write-Host "  [DELETE] 已删除源压缩包/分卷" -ForegroundColor DarkGray }
+            }
+        } else {
+            Remove-FailedExtractionTemp -TmpDir $r.Task.TargetDir
+            Write-Host "  [FAIL] 失败（源文件已保留）: $leaf" -ForegroundColor Red
+        }
+    }
+    Write-Host ""
+}
+
+if ($DeleteFlag) {
+    Write-Host "清理空文件夹..." -ForegroundColor Yellow
+    Write-Host "----------------------------------------"
+    Remove-EmptyDirs -Root $WorkDir -ProtectDirs @($Output)
+} else {
+    Write-Host "KeepFiles 模式，跳过删除" -ForegroundColor Gray
+}
+
+Write-Host ""
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "全部完成" -ForegroundColor Cyan
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host ""
+Read-Host "按回车键退出"
