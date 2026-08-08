@@ -103,11 +103,9 @@ function Get-RelativeDirectory {
 function Get-UniqueDirectoryPath {
     param([Parameter(Mandatory)][string]$DirectoryPath)
     if (-not (Test-Path -LiteralPath $DirectoryPath)) { return $DirectoryPath }
-    $item = Get-Item -LiteralPath $DirectoryPath -Force -ErrorAction SilentlyContinue
-    if ($item -is [System.IO.DirectoryInfo]) {
-        $children = @(Get-ChildItem -LiteralPath $DirectoryPath -Force -ErrorAction SilentlyContinue)
-        if ($children.Count -eq 0) { return $DirectoryPath }
-    }
+    # 已存在的空目录也算占用：各分配点靠「先建空目录」占名（串行预分配、并行解压）。
+    # 早期这里有「空目录可复用」捷径，导致不同链的同名内层包共享同一隔离临时目录，
+    # 先收割的链把目录搬走后，第二条链落位即崩溃（两个 543.zip 实测）。
     $parent = Split-Path -Parent $DirectoryPath
     $leaf = Split-Path -Leaf $DirectoryPath
     for ($i = 2; $i -lt 10000; $i++) {
