@@ -45,13 +45,13 @@
 | `PADIO.ps1` | `PADIO294` | 2 | mp4 → output0 → output | 智能落位 |
 | `FLYYZ_fixed.ps1` | `FLYYZ` | 2 | mp4 → output0 → output | 智能落位 |
 | `yecgaa_fixed.ps1` | `yecgaa` | 2 | mp4 → output0 → output | 智能落位 |
-| `yejiang.ps1` | `yejiang` | 2 | mp4 → output0 → output | 智能落位 |
+| `yejiang.ps1` | `yejiang` | 2 | mp4 → output0 → output（中间层 .jpg 伪装自动还原） | 智能落位 |
 | `DORO.ps1` | `doro` | 3 | mp4 → output0 → output1 → output | 智能落位 |
 | `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | 按文件名分类后走 PADIO 或 DORO 管线 | 智能落位 |
 | `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | 逐个手动分类（.mp4 与裸压缩包），改名 F_xx / Y_xx → output0\来源 → output\编号名 | 编号目录 |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | 直接解压到 output（按相对路径，不改名 mp4） | 结构保留 |
 | `custom.ps1` | 自定义（运行时输入，或 `-Password` 传入） | 1 | 直接解压；落位与删除策略用方向键菜单选（参数 `-Mode output/inplace`、`-KeepFiles` 可跳过交互） | 结构保留到 output / 就地平铺，均不套同名文件夹 |
-| `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output | 结构保留 / 扁平化 |
+| `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output（中间层 .jpg 伪装自动还原） | 结构保留 / 扁平化 |
 | `extract.ps1` | 见菜单 | 1–3 | 统一菜单分发到各管线 | 视所选管线而定 |
 
 所有脚本都支持 zip / 7z / rar 以及各类分卷（`.z01`、`.001`、`.partN.rar`、`.r00` 等）。
@@ -79,7 +79,7 @@
 - `standard`（层数 2）：PADIO / FLYYZ / yecgaa
 - `three-stage`（层数 3）：DORO
 - `direct`（层数 1）：c291
-- `yejiang`：子菜单——`simple`（深度 2 智能落位）/ `split-structured`（结构保留）/ `split-flatten`（扁平化到 `output\`）
+- `yejiang`：子菜单——`simple`（深度 2 智能落位）/ `split-structured`（结构保留）/ `split-flatten`（扁平化到 `output\`）；三种模式都会还原中间层的 .jpg 伪装
 
 `doro` 来源还会顺手清理 `好用的VPN和AI茶馆.txt` 之类的垃圾文件。
 
@@ -105,6 +105,8 @@
 - **估算进度条**（`Show-ExtractionProgress`）：WinRAR.exe 是 GUI 程序，不会向控制台输出任何进度。引擎在等待解压进程退出期间每 300ms 用 `Write-Progress` 刷新进度条（并行时每路一条）——百分比按「已解出字节 ÷ 源压缩包字节（分卷计全组）」估算、上限钳 99%，并附上最近解出的文件名。在 PowerShell 7 中，进度渲染会临时把 `MaxWidth` 减去 CJK 宽度赤字（避免默认 `Minimal` 单行视图把全角宽度算错、把右 `]` 挤到下一行），并对标签/状态按终端列宽 + CJK 全角宽度自适应截断（优先裁文件名、加省略号）。Windows PowerShell 5.1 没有 `$PSStyle`、只有占用底部保留区的经典进度条，与 CJK 日志叠加会错位重绘且无法压窄，故 5.1 下直接不渲染进度（每个包仍有 `[EXTRACT]` 日志）。内容多为已压缩媒体（接近 store 存储），估算接近真实；进度仅供观察，成败判定仍以退出码 + 空解压防护为准。
 
 - **跨链分卷重组**（`Merge-SplitVolumeGroups`，除 direct 管线的 `c291dGhwbHVz.ps1` 与 `custom.ps1`（无隔离目录、天然免疫）外全部脚本内置）：有的批次把内层先切成分卷（zip/7z/rar 各式），再把**每一卷**单独伪装成一个 mp4。阶段 0 的隔离目录会把同组分卷拆散到多个 `output0\` 子目录，下一层从入口卷解压会因找不到后续卷而失败。引擎在下一层扫描前把分散的同组卷聚回入口卷所在目录，并把相关链合并——整组解压成功才删全部外层源，失败则全部保留；入口卷缺失、卷名重复或目录混装其他文件时保守放弃重组并警告。
+
+- **yejiang 的 .jpg 伪装**（`Convert-JpgToZip`，仅 yejiang 管线：`yejiang.ps1`、`yejiang_split_steps_step3_mode.ps1`、`extract.ps1` 的 yejiang 三种模式）：yejiang 的中间压缩包还可能再伪装成 `.jpg`。第二次解压扫描入口之前，先在中间目录里递归查找 `.jpg`，把文件末尾带 zip 结构（EOCD 签名 `PK\x05\x06`）的改名为 `.zip`，然后照常解压、随链清理。zip 直接改扩展名、图片后面追加 zip 的「图种」都能识别。真正的图片保持原名不动，否则改成 `.zip` 后必然解压失败，拖垮整条链。`yejiang.ps1` 与 simple 模式在断点续传扫描之前做这一步，所以旧运行留下的、只剩 `.jpg` 的 `output0` 目录也能续跑。
 
 - **断点续传**：若上次运行已完成阶段 0、之后才失败，重跑时会扫描仍含压缩包的 `output0\<条目名>\` 目录并作为阶段 0 任务续跑，免去手动恢复已删除源 `.zip` 的麻烦。
 
@@ -170,13 +172,13 @@ Drop the `.mp4` / archive files into the script's directory, then run:
 | `PADIO.ps1` | `PADIO294` | 2 | mp4 → output0 → output | smart |
 | `FLYYZ_fixed.ps1` | `FLYYZ` | 2 | mp4 → output0 → output | smart |
 | `yecgaa_fixed.ps1` | `yecgaa` | 2 | mp4 → output0 → output | smart |
-| `yejiang.ps1` | `yejiang` | 2 | mp4 → output0 → output | smart |
+| `yejiang.ps1` | `yejiang` | 2 | mp4 → output0 → output (inner .jpg disguise auto-restored) | smart |
 | `DORO.ps1` | `doro` | 3 | mp4 → output0 → output1 → output | smart |
 | `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | classified into the PADIO or DORO pipeline | smart |
 | `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | per-file manual classify (mp4 and raw archives), renamed F_xx / Y_xx → output0\source → output\number | numbered dir |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | direct to output (by relative path, no mp4 rename) | structure-preserving |
 | `custom.ps1` | custom (typed at run time, or `-Password`) | 1 | direct; placement + deletion chosen via arrow-key menus (bypass with `-Mode output/inplace`, `-KeepFiles`) | structure-preserving / in-place flatten, never a same-name folder |
-| `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output | structure-preserving / flatten |
+| `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output (inner .jpg disguise auto-restored) | structure-preserving / flatten |
 | `extract.ps1` | see menu | 1–3 | unified menu dispatching to each pipeline | depends on chosen pipeline |
 
 Every script supports zip / 7z / rar and all kinds of split sets (`.z01`, `.001`, `.partN.rar`, `.r00`, etc.).
@@ -204,7 +206,7 @@ Wraps the whole engine behind an arrow-key menu; pick a source and it applies th
 - `standard` (depth 2): PADIO / FLYYZ / yecgaa
 - `three-stage` (depth 3): DORO
 - `direct` (depth 1): c291
-- `yejiang`: a sub-menu — `simple` (depth-2 smart) / `split-structured` (structure-preserving) / `split-flatten` (flatten into `output\`)
+- `yejiang`: a sub-menu — `simple` (depth-2 smart) / `split-structured` (structure-preserving) / `split-flatten` (flatten into `output\`); all three restore the inner .jpg disguise
 
 The `doro` source also cleans up junk files like `好用的VPN和AI茶馆.txt`.
 
@@ -230,6 +232,8 @@ Every script follows the same mental model:
 - **Estimated progress bars** (`Show-ExtractionProgress`): WinRAR.exe is a GUI-subsystem program and never writes progress to the console. While waiting for an extraction process, the engine refreshes a `Write-Progress` bar every 300ms (one per in-flight task) — the percentage is estimated as extracted bytes ÷ source archive bytes (split sets counted whole), capped at 99%, plus the most recently extracted file name. In PowerShell 7, progress rendering temporarily reduces `MaxWidth` by the CJK width deficit (avoiding the default `Minimal` single-line view mismeasuring full-width characters and wrapping the closing `]` onto a second line), while activity and status are clamped to the terminal width with CJK-aware display widths (full-width chars = 2 columns, file name truncated first with an ellipsis). Windows PowerShell 5.1 has no `$PSStyle` and only the classic reserved-region bar, which mis-renders against CJK logs and can't be narrowed, so 5.1 skips progress rendering entirely (the per-archive `[EXTRACT]` line still shows what is extracting). Content is mostly already-compressed media (near-store), so the estimate stays close to reality; progress is display-only — success is still judged solely by exit code + the empty-extraction guard.
 
 - **Cross-chain volume regrouping** (`Merge-SplitVolumeGroups`, built into every script except the direct pipelines `c291dGhwbHVz.ps1` and `custom.ps1`, which have no isolation dirs and are immune): some batches split the inner archive into a multi-volume set (zip/7z/rar) and disguise **each volume** as its own mp4. Stage-0 isolation then scatters the set across multiple `output0\` subdirs and the next layer fails from the entry volume (WinRAR cannot search volumes across directories). Before the next layer's scan, the engine moves scattered volumes of the same group back into the entry volume's directory and merges the involved chains — the whole set of outer sources is deleted only when the regrouped extraction succeeds, and all preserved on failure; missing entry volume, duplicate volume names, or mixed-content dirs make it conservatively skip the group with a warning.
+
+- **yejiang .jpg disguise** (`Convert-JpgToZip`, yejiang pipelines only: `yejiang.ps1`, `yejiang_split_steps_step3_mode.ps1`, and all three yejiang modes of `extract.ps1`): yejiang's intermediate archives may additionally be disguised as `.jpg`. Before the second extraction scans for entrypoints, the intermediate dirs are searched recursively for `.jpg` files, and those whose tail carries a zip structure (EOCD signature `PK\x05\x06`) are renamed to `.zip`, then extracted and chain-cleaned as usual. Both a zip with a changed extension and an image with a zip appended to it are detected. Real images keep their name; renaming one to `.zip` would fail extraction and sink the whole chain. `yejiang.ps1` and the simple mode run this before the resume scan, so an `output0` dir left by an earlier run that holds only a `.jpg` is resumed too.
 
 - **Resume**: if a prior run finished stage 0 and only failed later, a rerun scans `output0\<entry-name>\` dirs that still contain archives and resumes them as stage-0 jobs — no need to manually restore already-deleted source `.zip` files.
 
