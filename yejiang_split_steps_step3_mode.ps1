@@ -6,6 +6,7 @@
     Step 1: 递归查找脚本目录下的 .mp4（排除 output0/output），重命名为同名 .zip
     Step 2: 每个源压缩包解压到 output0\<相对路径>\<压缩包名>\（保留结构、隔离）
     Step 3: 该源 output0 子树内的压缩包解压到 output（可选 平铺 或 保留目录结构）
+            扫描前把伪装成 .jpg 的中间压缩包（带 zip 尾部目录）还原为 .zip，普通图片不动
     只有整条链（源 + 该源的所有中间/最终压缩包）全部解压成功后，才删除该链的源文件；
     失败链保留源文件与中间产物以便排查。
 .NOTES
@@ -583,6 +584,59 @@ function Remove-FailedExtractionTemp {
     else { Write-Host "  [KEEP] 解压失败，保留临时目录: $(Split-Path -Leaf $TmpDir)" -ForegroundColor Yellow }
 }
 
+# 判断文件是否带 zip 尾部目录（EOCD，签名 PK\x05\x06）：zip 直接改扩展名、图片后追加 zip 的图种都满足，
+# 普通图片不满足。EOCD 必在文件末尾 22 字节 + 最长 65535 字节注释之内，只读这段尾部即可。
+function Test-ZipEndRecord {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        $len = [int][Math]::Min($fs.Length, 65557)
+        if ($len -lt 22) { return $false }
+        [void]$fs.Seek(-$len, [System.IO.SeekOrigin]::End)
+        $buf = New-Object byte[] $len
+        $read = 0
+        while ($read -lt $len) {
+            $n = $fs.Read($buf, $read, $len - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        # Latin1 字节与字符一一映射，可直接用字符串检索字节签名
+        $tail = [System.Text.Encoding]::GetEncoding(28591).GetString($buf, 0, $read)
+        return $tail.IndexOf(('PK' + [char]5 + [char]6), [System.StringComparison]::Ordinal) -ge 0
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+# yejiang 的中间压缩包可能伪装成 .jpg：Step3 扫描入口前，把目录树里带 zip 尾部目录的 .jpg
+# 还原为 .zip，随后按普通入口解压（成功随链清理删除，失败随链保留）。
+# 真正的图片保持原名不动——改成 .zip 必然解压失败，会拖垮整条链、源文件永远删不掉。
+function Convert-JpgToZip {
+    param([Parameter(Mandatory)][string]$RootDir)
+
+    if (-not (Test-Path -LiteralPath $RootDir)) { return }
+    $jpgFiles = @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -ieq '.jpg' })
+
+    foreach ($file in $jpgFiles) {
+        if (-not (Test-ZipEndRecord -Path $file.FullName)) {
+            Write-Host "[SKIP] 非压缩包图片，保留原名: $($file.Name)" -ForegroundColor DarkGray
+            continue
+        }
+        $zipPath = Get-UniqueFilePath -FilePath (Join-Path $file.DirectoryName ($file.BaseName + ".zip"))
+        try {
+            Rename-Item -LiteralPath $file.FullName -NewName (Split-Path -Leaf $zipPath) -ErrorAction Stop
+            Write-Host "[RENAME] $($file.Name) -> $(Split-Path -Leaf $zipPath)" -ForegroundColor Green
+        } catch {
+            Write-Host "[ERROR] JPG 重命名失败: $($file.Name) - $_" -ForegroundColor Red
+        }
+    }
+}
+
 function Remove-EmptyDirs {
     param(
         [Parameter(Mandatory)][string]$Root,
@@ -820,6 +874,9 @@ foreach ($r in @(Invoke-ExtractionBatch -Tasks $step2Tasks -ThrottleLimit $paral
     }
 }
 Write-Host ""
+
+# 中间包伪装成 .jpg 的先还原为 .zip（详见函数注释）
+foreach ($c in @($chains | Where-Object { -not $_.FailedStage })) { Convert-JpgToZip -RootDir $c.Stage2Dir }
 
 # 内层分卷被拆装进多个外层源时，聚齐分散在各 Step2 目录的同组分卷并合并链（详见函数注释）
 foreach ($c in $chains) { $c | Add-Member -NotePropertyName Stage0Dir -NotePropertyValue $c.Stage2Dir }
