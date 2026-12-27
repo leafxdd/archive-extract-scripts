@@ -800,14 +800,14 @@ function Complete-OldestExtraction {
     [void]$InFlight.Dequeue()
     Write-ClassicProgress -Id $oldest.ProgressId -Activity $oldest.Label -Completed
     $ok = Complete-WinRARExtract -ExtractJob $oldest.ExtractJob
-    return [pscustomobject]@{ Task = $oldest.Task; Success = $ok }
+    return [pscustomobject]@{ Task = $oldest.Task; Success = $ok; ExitCode = $(if ($null -ne $proc) { $proc.ExitCode }) }
 }
 
 # 批量解压调度：窗口内最多 ThrottleLimit 个 WinRAR 并发，结果严格按提交顺序收割。
 # ThrottleLimit=1 时退化为"启动→等待→下一个"，与逐个同步解压完全等价。
 # 等待期间以 Write-Progress 显示各在飞任务的估算进度（百分比 + 当前解压文件）。
 # 任务对象需含 Entry / TargetDir / ArchiveKey（TargetDir 必须是调用方预创建的唯一隔离目录），
-# 返回 [{ Task; Success }]，顺序与输入一致。所有移动/删除等落位操作由调用方在收割后串行执行。
+# 返回 [{ Task; Success; ExitCode }]，顺序与输入一致。所有移动/删除等落位操作由调用方在收割后串行执行。
 function Invoke-ExtractionBatch {
     param(
         [object[]]$Tasks = @(),

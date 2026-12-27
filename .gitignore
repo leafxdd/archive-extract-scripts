@@ -4,6 +4,10 @@
 output/
 output0/
 output1/
+output0_auto/
+
+# Personal password list for auto.ps1
+passwords.txt
 
 # Local input archives and disguised archives
 *.mp4
