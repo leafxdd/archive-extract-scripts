@@ -36,6 +36,9 @@
 
 # 统一菜单：方向键交互选择来源，再跑对应管线
 .\extract.ps1
+
+# 不知道来源、不知道有几层：自动识别、自动试密码、一直解到底
+.\auto.ps1
 ```
 
 ## 脚本一览
@@ -53,6 +56,7 @@
 | `custom.ps1` | 自定义（运行时输入，或 `-Password` 传入） | 1 | 直接解压；落位与删除策略用方向键菜单选（参数 `-Mode output/inplace`、`-KeepFiles` 可跳过交互） | 结构保留到 output / 就地平铺，均不套同名文件夹 |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output（中间层 .jpg 伪装自动还原） | 结构保留 / 扁平化 |
 | `extract.ps1` | 见菜单 | 1–3 | 统一菜单分发到各管线 | 视所选管线而定 |
+| `auto.ps1` | 自动逐个试（内置 6 个 + 自定义） | 不限（默认上限 10） | 按内容识别 → 循环解压 → output | 智能落位 |
 
 所有脚本都支持 zip / 7z / rar 以及各类分卷（`.z01`、`.001`、`.partN.rar`、`.r00` 等）。
 
@@ -83,12 +87,26 @@
 
 `doro` 来源还会顺手清理 `好用的VPN和AI茶馆.txt` 之类的垃圾文件。
 
+### 自动循环 `auto.ps1`
+
+不需要知道来源和层数：把文件放进工作目录直接运行，解出来还是压缩包就继续解。
+
+- **按内容识别，不看后缀**：只改了后缀的 zip / 7z / rar、SteganographierGUI 的 mp4 / mp4(zarchiver) / mkv 三种隐写、视频或图片后面拼接的压缩包都能认出来。普通视频和图片不会动。
+- **WinRAR 打不开的先切出来**：zarchiver 模式、mkv 附件、视频后面拼接的 7z / rar 等，会先把压缩包部分复制到中间目录再解，这类文件需要额外一份磁盘空间。
+- **什么时候停**：某一层基本只有压缩包（占九成以上，或其余文件不到 1MB）才继续往下解；含有程序文件（`.exe`、`.dll` 等）或混有其他内容时视为最终内容，原样放进 `output\`，因此不会拆坏游戏自带的 `data.zip`。`.docx`、`.jar`、`.apk` 等一律不拆。没有继续拆的包会显示 `[KEEP]` 提示。
+- **自动试密码**：依次试 `-Password`、脚本同目录 `passwords.txt`（每行一个，UTF-8 编码）和内置的 6 个密码，成功过的优先。仍解不开的，等其他文件都处理完后集中询问一次。
+- **失败不丢文件**：整条链全部成功才删除源文件；任何一层失败，源文件都会恢复原名并保留。
+
+专用参数：`-Password <一个或多个>`、`-PasswordFile <路径>`、`-MaxDepth <N>`（默认 10）。中间文件放在 `output0_auto\`；随包附带的说明文件放在 `output\_附带文件\`。
+
+不支持：apate 等会改写文件头的伪装工具，以及改掉了分卷后缀的分卷。这些文件会被跳过或按失败处理，源文件都原样保留。
+
 ## 工作原理
 
-每个脚本都遵循同一套心智模型：
+除 `auto.ps1` 外，每个脚本都遵循同一套心智模型：
 
 1. **阶段 0 — 去伪装**（`direct` 管线跳过）：把 `.mp4` 改名为 `.zip`，用 WinRAR 解压到隔离的 `output0\<条目名>\`。
-2. **阶段 1+ — 逐层解包**：对上一层目录里发现的压缩包再次解压。每个脚本层数固定（1 / 2 / 3），没有开放式多轮循环。
+2. **阶段 1+ — 逐层解包**：对上一层目录里发现的压缩包再次解压。每个脚本层数固定（1 / 2 / 3）；需要不限层数时用 `auto.ps1`。
 3. **最终落位**：最后一层把内容放进 `output\`（智能落位或结构保留，按脚本而定）。
 4. **链式清理**：只有当某个源的整条链全部成功后，才删除它的压缩包；随后清理空的中间目录。
 
@@ -96,7 +114,7 @@
 
 - **空解压防护**：WinRAR 的退出码只对「数据加密」的压缩包可靠（密码错 → 7z 退 3、zip 退 10）。但对**头部加密的 7z**（`-mhe=on`），密码错时 WinRAR 会**退出 0 却什么都没解出来**——只看退出码就会误报成功并删除源文件。因此引擎额外要求：一次成功的解压必须在其（全新隔离的）目标目录里产出至少一个文件；「退出 0 但零文件」一律判为失败。这是早期「错密码内层包仍报成功、源文件被删」数据丢失 bug 的根因修复。
 
-- **错误日志校验**：加密的 7z（尤其是「仅存储」方式打包的）在密码错误或文件损坏时，WinRAR 也可能返回 0，并留下空文件夹或部分文件，退出码和空解压防护都会被骗过。因此每次解压都用 `-ilog` 让 WinRAR 把错误写进临时日志，日志里只要有记录就按失败处理，源文件保留。
+- **错误日志校验**：加密的 7z（尤其是「仅存储」方式打包的）在密码错误或文件损坏时，WinRAR 也可能返回 0，并留下空文件夹或部分文件，退出码和空解压防护都会被骗过。因此每次解压都用 `-ilog` 让 WinRAR 把错误写进临时日志，日志里只要有记录就按失败处理，源文件保留。zip 例外：它的退出码是可靠的，而隐写工具会在文件尾部写入假的 RAR 签名，使 WinRAR 正常解压的同时也记下错误，所以 zip 只看退出码。
 
 - **链式清理（chain-scoped cleanup）**：绝不在单步解压成功后就急着删源文件。每个初始源都带一条清理链，记录其改名后的源压缩包与由它衍生的全部中间/最终压缩包，只有整条链所需的各阶段都成功才删除；失败的链会保留源文件和中间压缩包以便排查。在层数 3 的管线里，中间层失败会直接跳过最终层。
 
@@ -118,7 +136,7 @@
 
 ## 密码说明
 
-各脚本按来源在顶部硬编码了密码：`yejiang`、`doro`、`PADIO294`、`c291dGhwbHVz`、`yecgaa`、`FLYYZ`。这些是用于解开第三方资源的固定口令，明文存放属设计取舍。⚠️ 本仓库为公开仓库，上述密码随源码一并公开。例外：`custom.ps1` 不内置密码，用 `-Password` 传入，不传则运行时询问。
+各脚本按来源在顶部硬编码了密码：`yejiang`、`doro`、`PADIO294`、`c291dGhwbHVz`、`yecgaa`、`FLYYZ`。这些是用于解开第三方资源的固定口令，明文存放属设计取舍。⚠️ 本仓库为公开仓库，上述密码随源码一并公开。例外：`custom.ps1` 不内置密码，用 `-Password` 传入，不传则运行时询问；`auto.ps1` 会逐个尝试上述密码，自己的密码写进 `passwords.txt` 即可（已被 git 忽略，不会上传）。
 
 新增来源时，复制 `FLYYZ_fixed.ps1`（标准的深度 2 模板：WinRAR-only、智能落位、空解压防护、链式删除），只改 `$Password` 和头部显示名即可。
 
@@ -167,6 +185,9 @@ Drop the `.mp4` / archive files into the script's directory, then run:
 
 # Unified menu: pick the source interactively, then run the matching pipeline
 .\extract.ps1
+
+# Unknown source or depth: detect, try passwords, and keep extracting to the end
+.\auto.ps1
 ```
 
 ## Scripts at a Glance
@@ -184,6 +205,7 @@ Drop the `.mp4` / archive files into the script's directory, then run:
 | `custom.ps1` | custom (typed at run time, or `-Password`) | 1 | direct; placement + deletion chosen via arrow-key menus (bypass with `-Mode output/inplace`, `-KeepFiles`) | structure-preserving / in-place flatten, never a same-name folder |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output (inner .jpg disguise auto-restored) | structure-preserving / flatten |
 | `extract.ps1` | see menu | 1–3 | unified menu dispatching to each pipeline | depends on chosen pipeline |
+| `auto.ps1` | tried automatically (6 built-in + your own) | unlimited (capped at 10 by default) | detect by content → extract in a loop → output | smart |
 
 Every script supports zip / 7z / rar and all kinds of split sets (`.z01`, `.001`, `.partN.rar`, `.r00`, etc.).
 
@@ -214,12 +236,26 @@ Wraps the whole engine behind an arrow-key menu; pick a source and it applies th
 
 The `doro` source also cleans up junk files like `好用的VPN和AI茶馆.txt`.
 
+### Automatic loop `auto.ps1`
+
+No need to know the source or the depth: put the files in the work directory and run it. As long as a layer yields more archives, it keeps extracting.
+
+- **Detects by content, not extension**: zip / 7z / rar with a changed extension, SteganographierGUI's mp4 / mp4(zarchiver) / mkv modes, and archives appended to a video or image. Ordinary videos and images are left alone.
+- **Carves out what WinRAR cannot open**: for zarchiver mode, mkv attachments, or a 7z / rar appended to a video, the archive part is first copied into the work folder. These files need extra disk space for that copy.
+- **When it stops**: it only goes deeper when a layer is essentially all archives (90% or more by size, or under 1 MB of other files). A layer with program files (`.exe`, `.dll`, etc.) or other content is treated as final and placed in `output\` as is, so a game's own `data.zip` is never taken apart. `.docx`, `.jar`, `.apk` and the like are never unpacked. Archives left inside are reported with a `[KEEP]` line.
+- **Tries passwords automatically**: `-Password`, then `passwords.txt` next to the script (one per line, UTF-8), then the 6 built-in ones, with recently successful ones first. Whatever is still locked is asked about once, after everything else is done.
+- **Failures never lose files**: the source is deleted only when the entire chain succeeds; if any layer fails, the source gets its original name back and is kept.
+
+Its own parameters: `-Password <one or more>`, `-PasswordFile <path>`, `-MaxDepth <N>` (default 10). Intermediate files go to `output0_auto\`; readme-type files that came along go to `output\_附带文件\`.
+
+Not supported: tools such as apate that rewrite the file header, and split volumes whose volume suffix was changed. These are skipped or reported as failed; the files stay as they were.
+
 ## How It Works
 
-Every script follows the same mental model:
+Except for `auto.ps1`, every script follows the same mental model:
 
 1. **Stage 0 — Unmask** (skipped by the `direct` pipeline): rename `.mp4` → `.zip`, extract with WinRAR into an isolated `output0\<entry-name>\`.
-2. **Stage 1+ — Unwrap**: re-extract the archives found in the previous stage's directory. Each script has a fixed depth (1 / 2 / 3); there is no open-ended multi-pass loop.
+2. **Stage 1+ — Unwrap**: re-extract the archives found in the previous stage's directory. Each script has a fixed depth (1 / 2 / 3); use `auto.ps1` when the depth is unknown.
 3. **Final placement**: the last layer places content into `output\` (smart or structure-preserving, per script).
 4. **Chain-scoped cleanup**: a source's archives are deleted only after its whole chain succeeds; then empty intermediate dirs are removed.
 
@@ -227,7 +263,7 @@ Every script follows the same mental model:
 
 - **Empty-extraction guard**: WinRAR's exit code is only reliable for *data*-encrypted archives (wrong password → 7z exits 3, zip exits 10). But for a **header-encrypted 7z** (`-mhe=on`), a wrong password makes WinRAR **exit 0 while extracting nothing** — trusting the exit code alone reports false success and deletes the source. So the engine also requires that a successful extraction produced at least one item in its (freshly isolated) target dir; "exit 0 but zero items" is treated as failure. This is the root-cause fix for the earlier data-loss bug.
 
-- **Error-log check**: for encrypted 7z archives (especially store-mode ones), WinRAR may exit 0 even when the password is wrong or the file is corrupted, leaving empty folders or only some of the files behind — which fools both the exit code and the empty-extraction guard. So every extraction also uses `-ilog` to have WinRAR write errors to a temporary log; any logged error counts as a failure and the source is kept.
+- **Error-log check**: for encrypted 7z archives (especially store-mode ones), WinRAR may exit 0 even when the password is wrong or the file is corrupted, leaving empty folders or only some of the files behind — which fools both the exit code and the empty-extraction guard. So every extraction also uses `-ilog` to have WinRAR write errors to a temporary log; any logged error counts as a failure and the source is kept. Zip is the exception: its exit code is reliable, while steganography tools write fake RAR signatures at the end of the file, which make WinRAR log errors even though it extracts the zip correctly. So zip is judged by exit code alone.
 
 - **Chain-scoped cleanup**: never delete source archives right after one step succeeds. Each initial source carries a cleanup chain tracking its renamed source archive plus every intermediate/final archive derived from it; it is deleted only after all required stages succeed. Failed chains keep their source and intermediate archives for debugging. In the depth-3 pipeline, a failed middle layer skips the final layer entirely.
 
@@ -249,7 +285,7 @@ Every script follows the same mental model:
 
 ## Passwords
 
-Passwords are hardcoded per source at the top of each script: `yejiang`, `doro`, `PADIO294`, `c291dGhwbHVz`, `yecgaa`, `FLYYZ`. These are fixed credentials for unlocking third-party resources; plaintext storage is a deliberate trade-off. ⚠️ This is a public repository, so the passwords above are published along with the source. Exception: `custom.ps1` has no built-in password — pass `-Password`, or it prompts at run time.
+Passwords are hardcoded per source at the top of each script: `yejiang`, `doro`, `PADIO294`, `c291dGhwbHVz`, `yecgaa`, `FLYYZ`. These are fixed credentials for unlocking third-party resources; plaintext storage is a deliberate trade-off. ⚠️ This is a public repository, so the passwords above are published along with the source. Exception: `custom.ps1` has no built-in password — pass `-Password`, or it prompts at run time. `auto.ps1` tries all of the above; put your own in `passwords.txt` (git-ignored, never uploaded).
 
 To add a new source, copy `FLYYZ_fixed.ps1` (the canonical depth-2 template: WinRAR-only, smart placement, empty-guard, chain-scoped deletion) and change only `$Password` and the display name in the header.
 
