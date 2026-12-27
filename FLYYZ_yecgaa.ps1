@@ -639,6 +639,7 @@ function Rename-ArchiveGroup {
 # ==================== 解压包装（全部使用 WinRAR）====================
 # 启动一个 WinRAR 解压进程（不等待）。返回任务句柄，由 Complete-WinRARExtract 收割。
 # WinRAR.exe 是 GUI 程序，必须等进程退出才能拿到真实退出码；-or = 同名自动改名兜底；-inul = 禁错误弹窗，防无人值守卡死。
+# -ilog = 把错误写进独立日志：WinRAR 解加密 7z 时，密码错误或文件损坏也可能返回 0，只有日志会如实记录。
 function Start-WinRARExtract {
     param(
         [Parameter(Mandatory)][string]$ArchivePath,
@@ -647,11 +648,13 @@ function Start-WinRARExtract {
     )
 
     New-DirectoryIfMissing -Path $TargetDir
+    $logPath = Join-Path ([System.IO.Path]::GetTempPath()) ("winrar_extract_{0}.log" -f [guid]::NewGuid().ToString('N'))
     $proc = Start-Process -FilePath $WinRarExe -ArgumentList @(
         'x',
         "-p$ArchiveKey",
         '-ibck',
         '-inul',
+        "`"-ilog$logPath`"",
         '-y',
         '-or',
         "`"$(ConvertTo-PlainPath $ArchivePath)`"",
@@ -663,10 +666,10 @@ function Start-WinRARExtract {
     # 使 WaitForExit()/ExitCode 在 5.1 与 7 下都可靠。
     try { $null = $proc.Handle } catch { }
 
-    return [pscustomobject]@{ Proc = $proc; ArchivePath = $ArchivePath; TargetDir = $TargetDir }
+    return [pscustomobject]@{ Proc = $proc; ArchivePath = $ArchivePath; TargetDir = $TargetDir; LogPath = $logPath }
 }
 
-# 等待解压进程退出并校验结果（退出码 + 空解压防护）。
+# 等待解压进程退出并校验结果：退出码为 0、错误日志为空、确实解出了内容，三者缺一不可。
 function Complete-WinRARExtract {
     param([Parameter(Mandatory)][pscustomobject]$ExtractJob)
 
@@ -674,8 +677,23 @@ function Complete-WinRARExtract {
     if ($null -eq $proc) { return $false }
     $proc.WaitForExit()
 
-    if ($proc.ExitCode -ne 0) {
-        # 数据加密档退出码可靠：7z 档=3，zip 档=10，rar 档=非 0
+    # 取出错误日志的最后一行并删除日志文件；没有错误时 WinRAR 不会创建它
+    $lastError = $null
+    if ($ExtractJob.LogPath -and (Test-Path -LiteralPath $ExtractJob.LogPath)) {
+        try {
+            $lastError = [System.IO.File]::ReadAllLines($ExtractJob.LogPath) | Where-Object { $_.Trim() } | Select-Object -Last 1
+        } catch { }
+        if (-not $lastError) { $lastError = '（错误日志无法读取）' }
+        Remove-Item -LiteralPath $ExtractJob.LogPath -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($proc.ExitCode -ne 0) { return $false }
+
+    # 加密 7z（尤其"仅存储"方式）密码错误或文件损坏时，WinRAR 会返回 0 并留下空文件夹或部分文件，
+    # 退出码与"解出了内容"两项检查都会被骗过而误删源文件，只有错误日志可靠。
+    if ($lastError) {
+        Write-Host "  [FAIL] 退出码 0 但 WinRAR 记录了错误（密码错误或文件损坏）: $(Split-Path -Leaf $ExtractJob.ArchivePath)" -ForegroundColor Red
+        Write-Host "         $($lastError.Trim())" -ForegroundColor DarkGray
         return $false
     }
 
