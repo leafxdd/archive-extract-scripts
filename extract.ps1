@@ -569,7 +569,7 @@ function Start-WinRARExtract {
     $logPath = Join-Path ([System.IO.Path]::GetTempPath()) ("winrar_extract_{0}.log" -f [guid]::NewGuid().ToString('N'))
     $proc = Start-Process -FilePath $WinRarExe -ArgumentList @(
         'x',
-        "-p$ArchiveKey",
+        "`"-p$ArchiveKey`"",
         '-ibck',
         '-inul',
         "`"-ilog$logPath`"",
