@@ -110,6 +110,8 @@
 
 - **断点续传**：若上次运行已完成阶段 0、之后才失败，重跑时会扫描仍含压缩包的 `output0\<条目名>\` 目录并作为阶段 0 任务续跑，免去手动恢复已删除源 `.zip` 的麻烦。
 
+- **长路径兼容**（`Enable-LongPathMode`，全部脚本内置）：在没有启用系统长路径（`LongPathsEnabled`）的电脑上，Windows PowerShell 5.1 能列出完整路径达到 260 字符的文件，却无法访问它，表现为重命名报「不存在项」、源包删不掉。脚本启动时会自动探测，必要时把工作目录换成 `\\?\` 前缀形式来绕过限制，文件名不会被截断，也不需要改系统设置。PowerShell 7 和已启用长路径的系统不受影响，行为不变。
+
 - **路径安全 & 不覆盖**：全程使用 `-LiteralPath`，正确处理含 `[` `]`、中文、空格等字符的文件名；目标目录冲突时加 `__2`/`__3` 后缀，落位冲突时把既有项改名为 `__existing_2` 等再移入；WinRAR 以 `-or` 调用作为第二道保险。
 
 ## 密码说明
@@ -236,6 +238,8 @@ Every script follows the same mental model:
 - **yejiang .jpg disguise** (`Convert-JpgToZip`, yejiang pipelines only: `yejiang.ps1`, `yejiang_split_steps_step3_mode.ps1`, and all three yejiang modes of `extract.ps1`): yejiang's intermediate archives may additionally be disguised as `.jpg`. Before the second extraction scans for entrypoints, the intermediate dirs are searched recursively for `.jpg` files, and those whose tail carries a zip structure (EOCD signature `PK\x05\x06`) are renamed to `.zip`, then extracted and chain-cleaned as usual. Both a zip with a changed extension and an image with a zip appended to it are detected. Real images keep their name; renaming one to `.zip` would fail extraction and sink the whole chain. `yejiang.ps1` and the simple mode run this before the resume scan, so an `output0` dir left by an earlier run that holds only a `.jpg` is resumed too.
 
 - **Resume**: if a prior run finished stage 0 and only failed later, a rerun scans `output0\<entry-name>\` dirs that still contain archives and resumes them as stage-0 jobs — no need to manually restore already-deleted source `.zip` files.
+
+- **Long path support** (`Enable-LongPathMode`, built into every script): on machines without system long paths enabled (`LongPathsEnabled`), Windows PowerShell 5.1 can list a file whose full path reaches 260 characters but cannot access it — renaming reports that the item does not exist, and source archives are silently left undeleted. The scripts detect this at startup and, when needed, switch the work directory to its `\\?\` form to bypass the limit. File names are never truncated and no system setting has to change. PowerShell 7 and systems with long paths enabled are unaffected.
 
 - **Path safety & no overwrite**: `-LiteralPath` everywhere to handle names with `[` `]`, CJK, spaces, etc.; target-dir conflicts get a `__2`/`__3` suffix, placement conflicts rename the existing item to `__existing_2` etc. before moving the new one in; WinRAR is invoked with `-or` as a second guard.
 
