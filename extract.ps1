@@ -43,6 +43,83 @@ try {
 $WinRarExe = Join-Path $env:ProgramFiles "WinRAR\WinRAR.exe"
 $DeleteFlag = -not $KeepFiles
 
+# ==================== 长路径兼容 ====================
+# 长路径兼容：Windows PowerShell 5.1 在未启用系统长路径（LongPathsEnabled=0）的电脑上，达到 260 字符的
+# 路径能被枚举出来，却无法按完整路径访问：Rename-Item 报"不存在项"，Test-Path 返回 False，删除静默失效。
+# 此时把工作目录换成 \\?\ 前缀形式，由它派生的所有路径随之绕过限制，文件名无需截断。
+# PowerShell 7 与已启用长路径的系统不进入兼容模式，行为不变。
+function Test-LongPathSupport {
+    if ($PSVersionTable.PSVersion.Major -ge 6) { return $true }
+    # 只读探测：查询一个超长且必不存在的文件。支持长路径时系统答"文件不存在"，不支持时答"路径无效"。
+    # 直接测当前进程的实际能力，比读注册表可靠（还受宿主程序清单、改完是否重启进程影响）。
+    try {
+        [void][System.IO.File]::GetAttributes((Join-Path $env:SystemRoot ('x' * 250)))
+        return $true
+    } catch [System.IO.FileNotFoundException] {
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function ConvertTo-LongPath {
+    param([Parameter(Mandatory)][string]$Path)
+    # \\?\ 路径不再做规范化，必须先展开成绝对路径
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    if ($full.StartsWith('\\?\', [System.StringComparison]::Ordinal)) { return $full }
+    $full = [System.IO.Path]::GetFullPath($full)
+    if ($full.StartsWith('\\', [System.StringComparison]::Ordinal)) { return '\\?\UNC\' + $full.Substring(2) }
+    return '\\?\' + $full
+}
+
+# 去掉 \\?\ 前缀，供界面显示和传给 WinRAR（WinRAR 自身支持长路径）。
+function ConvertTo-PlainPath {
+    param([Parameter(Mandatory)][string]$Path)
+    if ($Path.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) { return '\\' + $Path.Substring(8) }
+    if ($Path.StartsWith('\\?\', [System.StringComparison]::Ordinal)) { return $Path.Substring(4) }
+    return $Path
+}
+
+# 5.1 的 Join-Path / Rename-Item 不认 \\?\ 路径（把 ? 当驱动器解析而报错），兼容模式下以别名换成这两个实现。
+function Join-LongPath {
+    param(
+        [Parameter(Mandatory, Position = 0)][string]$Path,
+        [Parameter(Mandatory, Position = 1)][AllowEmptyString()][string]$ChildPath
+    )
+    return $Path.TrimEnd('\') + '\' + $ChildPath.TrimStart('\')
+}
+
+function Rename-LongPathItem {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$LiteralPath,
+        [Parameter(Mandatory)][string]$NewName
+    )
+    $target = Join-LongPath (Split-Path -Parent $LiteralPath) $NewName
+    try {
+        if ([System.IO.Directory]::Exists($LiteralPath)) { [System.IO.Directory]::Move($LiteralPath, $target) }
+        else { [System.IO.File]::Move($LiteralPath, $target) }
+    } catch {
+        throw $_.Exception.GetBaseException().Message
+    }
+}
+
+# 需要时启用兼容模式，返回后续应使用的工作目录；不需要（或 .NET 过旧、不认 \\?\）时原样返回。
+function Enable-LongPathMode {
+    param([Parameter(Mandatory)][string]$RootDir)
+
+    if (Test-LongPathSupport) { return $RootDir }
+    try { $longRoot = ConvertTo-LongPath -Path $RootDir } catch { return $RootDir }
+    if (-not [System.IO.Directory]::Exists($longRoot)) { return $RootDir }
+
+    Set-Alias -Name Join-Path -Value Join-LongPath -Scope Script
+    Set-Alias -Name Rename-Item -Value Rename-LongPathItem -Scope Script
+    Write-Host "[INFO] 系统未启用长路径支持，已切换到长路径兼容模式" -ForegroundColor DarkGray
+    return $longRoot
+}
+
+$WorkDir = Enable-LongPathMode -RootDir $WorkDir
+
 # 以下脚本级变量在选择来源后于主入口设置，供各管线/层级函数读取
 $Password  = $null
 $JunkFiles = @()
@@ -495,8 +572,8 @@ function Start-WinRARExtract {
         '-inul',
         '-y',
         '-or',
-        "`"$ArchivePath`"",
-        "`"$TargetDir\`""
+        "`"$(ConvertTo-PlainPath $ArchivePath)`"",
+        "`"$(ConvertTo-PlainPath $TargetDir)\`""
     ) -PassThru -NoNewWindow
 
     # 5.1 下 Start-Process -PassThru 的进程对象若不先取一次句柄，退出后 .ExitCode 会变 $null
@@ -705,7 +782,7 @@ function Invoke-ExtractionBatch {
             $results.Add((Complete-OldestExtraction -InFlight $inFlight))
         }
         $submitted++
-        Write-Host "[EXTRACT] ($(Get-EntryLabel -Entry $task.Entry)) $(Split-Path -Leaf $task.Entry.Path) -> $($task.TargetDir)" -ForegroundColor Yellow
+        Write-Host "[EXTRACT] ($(Get-EntryLabel -Entry $task.Entry)) $(Split-Path -Leaf $task.Entry.Path) -> $(ConvertTo-PlainPath $task.TargetDir)" -ForegroundColor Yellow
         $extractJob = Start-WinRARExtract -ArchivePath $task.Entry.Path -TargetDir $task.TargetDir -ArchiveKey $task.ArchiveKey
         $label = "解压 [{0}/{1}] {2}" -f $submitted, $Tasks.Count, (Split-Path -Leaf $task.Entry.Path)
         $totalBytes = Get-ArchiveGroupBytes -Entry $task.Entry
@@ -1143,7 +1220,7 @@ function Remove-JunkFiles {
         Where-Object { $JunkFiles -contains $_.Name } |
         ForEach-Object {
             Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-            Write-Host "  [DELETE] $($_.FullName)" -ForegroundColor DarkGray
+            Write-Host "  [DELETE] $(ConvertTo-PlainPath $_.FullName)" -ForegroundColor DarkGray
             $deleted++
         }
     if ($deleted -gt 0) { Write-Host "  [OK] 已删除 $deleted 个垃圾文件" -ForegroundColor Green }
@@ -1679,7 +1756,7 @@ if (-not (Test-Path -LiteralPath $WinRarExe)) {
     Read-Host "按回车键退出"; exit 1
 }
 Write-Host "[OK] WinRAR: $WinRarExe" -ForegroundColor Green
-Write-Host "工作目录: $WorkDir" -ForegroundColor Gray
+Write-Host "工作目录: $(ConvertTo-PlainPath $WorkDir)" -ForegroundColor Gray
 if (-not $DeleteFlag) { Write-Host "KeepFiles: 已启用（不删除任何源文件）" -ForegroundColor Gray }
 if ($Parallel -gt 1) { Write-Host "并行度: $Parallel" -ForegroundColor Gray }
 Write-Host ""
