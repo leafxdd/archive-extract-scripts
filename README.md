@@ -96,6 +96,8 @@
 
 - **空解压防护**：WinRAR 的退出码只对「数据加密」的压缩包可靠（密码错 → 7z 退 3、zip 退 10）。但对**头部加密的 7z**（`-mhe=on`），密码错时 WinRAR 会**退出 0 却什么都没解出来**——只看退出码就会误报成功并删除源文件。因此引擎额外要求：一次成功的解压必须在其（全新隔离的）目标目录里产出至少一个文件；「退出 0 但零文件」一律判为失败。这是早期「错密码内层包仍报成功、源文件被删」数据丢失 bug 的根因修复。
 
+- **错误日志校验**：加密的 7z（尤其是「仅存储」方式打包的）在密码错误或文件损坏时，WinRAR 也可能返回 0，并留下空文件夹或部分文件，退出码和空解压防护都会被骗过。因此每次解压都用 `-ilog` 让 WinRAR 把错误写进临时日志，日志里只要有记录就按失败处理，源文件保留。
+
 - **链式清理（chain-scoped cleanup）**：绝不在单步解压成功后就急着删源文件。每个初始源都带一条清理链，记录其改名后的源压缩包与由它衍生的全部中间/最终压缩包，只有整条链所需的各阶段都成功才删除；失败的链会保留源文件和中间压缩包以便排查。在层数 3 的管线里，中间层失败会直接跳过最终层。
 
 - **智能落位**（`Move-SmartExtractedContent`）：WinRAR 无法把压缩包内容列到标准输出，于是先把它解压进 `output\` 下的隔离临时目录再检查结构——若顶层至少含一个文件夹，就把每个顶层条目直接移入 `output\`；若顶层全是散落文件，则把临时目录改名为同名子目录，避免文件散落一地。
@@ -224,6 +226,8 @@ Every script follows the same mental model:
 ### Key Design
 
 - **Empty-extraction guard**: WinRAR's exit code is only reliable for *data*-encrypted archives (wrong password → 7z exits 3, zip exits 10). But for a **header-encrypted 7z** (`-mhe=on`), a wrong password makes WinRAR **exit 0 while extracting nothing** — trusting the exit code alone reports false success and deletes the source. So the engine also requires that a successful extraction produced at least one item in its (freshly isolated) target dir; "exit 0 but zero items" is treated as failure. This is the root-cause fix for the earlier data-loss bug.
+
+- **Error-log check**: for encrypted 7z archives (especially store-mode ones), WinRAR may exit 0 even when the password is wrong or the file is corrupted, leaving empty folders or only some of the files behind — which fools both the exit code and the empty-extraction guard. So every extraction also uses `-ilog` to have WinRAR write errors to a temporary log; any logged error counts as a failure and the source is kept.
 
 - **Chain-scoped cleanup**: never delete source archives right after one step succeeds. Each initial source carries a cleanup chain tracking its renamed source archive plus every intermediate/final archive derived from it; it is deleted only after all required stages succeed. Failed chains keep their source and intermediate archives for debugging. In the depth-3 pipeline, a failed middle layer skips the final layer entirely.
 
