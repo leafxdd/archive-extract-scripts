@@ -3,26 +3,30 @@
 .SYNOPSIS
     FLYYZ/yecgaa 手动分类融合解压脚本（全 WinRAR 版）
 .DESCRIPTION
-    1. 扫描工作目录中的 .mp4 与裸压缩包（zip/7z/rar/各类分卷，非 F_*/Y_* 编号名），
-       对每个来源弹出方向键菜单手动选择管线：FLYYZ（密码 FLYYZ）/ yecgaa（密码 yecgaa）/ 跳过。
+    1. 按文件内容找出工作目录里的压缩包（伪装成 .mp4 / 图片的、只改了后缀的、普通压缩包和分卷），
+       对每个非 F_*/Y_* 编号名的来源弹出方向键菜单手动选择：FLYYZ（密码 FLYYZ）/ yecgaa（密码 yecgaa）/ 跳过。
        全部询问完毕后才开始处理（需先知道每组总数，才能确定编号补零宽度）。
-    2. 还原/改名为编号名：.mp4 -> F_1.zip、F_2.zip…（yecgaa 组为 Y_1.zip…）；
-       裸压缩包整组改名并保留真实扩展名（F_3.7z、F_4.zip+F_4.z01…）。
+    2. 改名为编号名：F_1.zip、F_2.7z…（yecgaa 组为 Y_1.zip…）；分卷整组改名（F_4.zip+F_4.z01…）。
        组内数量达两位数时补零（F_01），三位数 F_001，以此类推。
-    3. 第一层：编号名入口（F_xx.zip / F_xx.7z 等）解压到 output0\FLYYZ\F_xx\，Y_xx 同理。
-    4. 最终层：把 output0\<来源>\<编号名>\ 中发现的压缩包全部解压到 output\<编号名>\
-       （输出不再分来源，密码仍按组区分；不做 smart 判断，固定落到编号名目录）。
-    5. 只有整条解压链全部成功后，才删除该链的源文件与中间压缩包；失败链保留以便排查。
+    3. 逐层解压到 output0\<来源>\<编号名>\<序号>\（隔离，不平铺）。
+    4. 每解一层就重新检查，不限定层数：固有层数以内见到压缩包就解；超过之后，这一层基本都是压缩包才继续，
+       否则视为最终内容（含程序文件的一层不会再拆）。固有层数之外解不开的压缩包原样放进 output
+    5. 最终内容全部放进 output\<编号名>\（输出不分来源，不做 smart 判断）。固有层数之外的某一层有多个
+       压缩包时，各放一个子文件夹，避免互相混在一起。
+    6. 只有整条解压链全部成功后才删除源文件；失败时源文件保留编号名，重跑时按前缀直接识别，不再询问。
 .NOTES
-    全部解压均使用 WinRAR，不再依赖 7-Zip。
-    退出码 0 但未解出任何内容（头加密 7z 遇错误密码的典型表现）一律按失败处理，避免误删。
+    全部解压均使用 WinRAR，不依赖 7-Zip。
+    压缩包按文件内容识别，不看后缀；普通视频和图片不会被改名或解压。
+    中间文件放在 output0\；某个中间压缩包解开后立即删除以节省空间（源文件仍在，可随时重来）。
+    -MaxDepth N 限制最多解多少层（默认 10）。
     -Parallel N 可让最多 N 个 WinRAR 同时解压（默认 1 = 串行）；落位与删除始终串行。
-    SSD 建议 2-4，机械硬盘建议保持 1（并行寻道反而更慢）。#>
-
+    SSD 建议 2-4，机械硬盘建议保持 1（并行寻道反而更慢）。
+#>
 
 param(
     [string]$WorkDir = $PSScriptRoot,
     [switch]$KeepFiles = $false,
+    [int]$MaxDepth = 10,
     [int]$Parallel = 1
 )
 
@@ -120,12 +124,14 @@ $Profiles = @{
         Display  = "FLYYZ"
         Password = "FLYYZ"
         Prefix   = "F"
+        Depth    = 2
     }
     yecgaa = [pscustomobject]@{
         Key      = "yecgaa"
         Display  = "yecgaa"
         Password = "yecgaa"
         Prefix   = "Y"
+        Depth    = 2
     }
 }
 
@@ -307,27 +313,6 @@ function Get-NormalizedPath {
     } catch {
         return $Path.TrimEnd('\', '/')
     }
-}
-
-function Test-IsUnderPath {
-    param(
-        [Parameter(Mandatory)][string]$ChildPath,
-        [Parameter(Mandatory)][string]$ParentPath
-    )
-    $child = Get-NormalizedPath $ChildPath
-    $parent = Get-NormalizedPath $ParentPath
-    return ($child -ieq $parent) -or ($child.StartsWith($parent + '\', [System.StringComparison]::OrdinalIgnoreCase))
-}
-
-function Test-IsUnderAnyPath {
-    param(
-        [Parameter(Mandatory)][string]$ChildPath,
-        [string[]]$ParentPaths = @()
-    )
-    foreach ($parent in $ParentPaths) {
-        if ($parent -and (Test-IsUnderPath -ChildPath $ChildPath -ParentPath $parent)) { return $true }
-    }
-    return $false
 }
 
 function Get-SafeFolderName {
@@ -926,6 +911,33 @@ function Invoke-ExtractionBatch {
     return $results.ToArray()
 }
 
+# smart 落位（解压成功后）：tmp 顶层含文件夹则把各项铺到 OutputDir；全是文件则整体改名为同名目录。
+# 目标冲突一律改名让位，绝不覆盖。必须在主线程串行调用（check-then-act 不可并发）。
+function Move-SmartExtractedContent {
+    param(
+        [Parameter(Mandatory)][string]$TmpDir,
+        [Parameter(Mandatory)][string]$OutputDir,
+        [Parameter(Mandatory)][string]$BaseName
+    )
+
+    $items = @(Get-ChildItem -LiteralPath $TmpDir -Force -ErrorAction SilentlyContinue)
+    $hasFolder = @($items | Where-Object { $_.PSIsContainer }).Count -gt 0
+
+    if ($hasFolder) {
+        Write-Host "  [SMART] 根目录含文件夹，直接铺到 output" -ForegroundColor DarkGray
+        foreach ($item in $items) {
+            $dest = Join-Path $OutputDir $item.Name
+            if (Test-Path -LiteralPath $dest) { [void](Move-ExistingPathAside -Path $dest) }
+            Move-Item -LiteralPath $item.FullName -Destination $dest -ErrorAction Stop
+        }
+        Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        $dest = Get-UniqueDirectoryPath -DirectoryPath (Join-Path $OutputDir $BaseName)
+        Write-Host "  [SMART] 根目录无文件夹，解压到同名目录: $(Split-Path -Leaf $dest)" -ForegroundColor DarkGray
+        Move-Item -LiteralPath $TmpDir -Destination $dest -ErrorAction Stop
+    }
+}
+
 # 最终层落位（串行）：把隔离临时目录的全部内容移入 output\<编号名>\；不做 smart 结构判断。
 # 链内多个内层压缩包共用同一个编号名目录，条目冲突时把既有项改名让位。必须在主线程串行调用。
 function Move-ExtractedContentIntoNamedDir {
@@ -943,52 +955,29 @@ function Move-ExtractedContentIntoNamedDir {
     Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 解压失败的隔离临时目录：空则删除，有残留则保留供排查。
-function Remove-FailedExtractionTemp {
-    param([Parameter(Mandatory)][string]$TmpDir)
-
-    if (-not (Test-Path -LiteralPath $TmpDir)) { return }
-    $leftover = @(Get-ChildItem -LiteralPath $TmpDir -Force -ErrorAction SilentlyContinue)
-    if ($leftover.Count -eq 0) { Remove-Item -LiteralPath $TmpDir -Force -ErrorAction SilentlyContinue }
-    else { Write-Host "  [KEEP] 解压失败，保留临时目录: $(Split-Path -Leaf $TmpDir)" -ForegroundColor Yellow }
-}
-
 # ==================== 管线处理 ====================
-# 手动分类初始来源并统一编号：.mp4 还原为 F_x.zip / Y_x.zip；裸压缩包（zip/7z/rar/各类分卷，
-# 非 F_*/Y_* 编号名）整组改名为编号名并保留真实扩展名（F_3.7z、F_4.zip+F_4.z01…）。
-# 已是编号名的入口属上次运行遗留，步骤 1 按名字前缀直接进管线，不重复询问。
+# 手动分类初始来源并统一编号：单文件按实际格式改名（F_1.zip、F_2.7z；需要先切出来的保留原后缀），
+# 分卷整组改名并保留真实扩展名（F_4.zip+F_4.z01…）。
+# 已是编号名的来源属上次运行遗留，主流程按名字前缀直接处理，不重复询问。
 function Convert-ClassifiedSources {
     param([string[]]$ExcludeDirs)
 
-    $mp4Files = @(Get-FilesWithPrunedDirs -RootDir $WorkDir -ExcludeDirs $ExcludeDirs |
-        Where-Object { $_.Extension -ieq '.mp4' })
-    $rawEntries = @(Get-ArchiveEntrypoints -RootDir $WorkDir -ExcludeDirs $ExcludeDirs |
-        Where-Object { $null -eq (Get-ProfileForName -BaseName $_.Base) })
-
-    if ($mp4Files.Count -eq 0 -and $rawEntries.Count -eq 0) {
-        Write-Host "未发现待分类的 .mp4 / 压缩包文件" -ForegroundColor Gray
+    $sources = @(Get-SourceArchives -ExcludeDirs $ExcludeDirs -ReportVideo |
+        Where-Object { $null -eq (Get-ProfileForName -BaseName $_.Entry.Base) })
+    if ($sources.Count -eq 0) {
+        Write-Host "未发现待分类的压缩包" -ForegroundColor Gray
         return
     }
 
-    # 先把所有来源逐个问完：补零宽度取决于每组总数（.mp4 与裸压缩包合并计数），必须在改名前确定。
+    # 先把所有来源逐个问完（.mp4 在前）：补零宽度取决于每组总数，必须在改名前确定。
     $classified = @()
     $skipped = 0
-    foreach ($file in $mp4Files) {
-        $archiveProfile = Select-ProfileForFile -DisplayName $file.Name
-        if ($null -eq $archiveProfile) {
-            $skipped++
-            continue
-        }
-        $classified += [pscustomobject]@{ Kind = 'mp4'; File = $file; Entry = $null; Profile = $archiveProfile }
-    }
-    foreach ($entry in $rawEntries) {
-        $display = "{0}（{1}）" -f (Split-Path -Leaf $entry.Path), (Get-EntryLabel -Entry $entry)
-        $archiveProfile = Select-ProfileForFile -DisplayName $display
-        if ($null -eq $archiveProfile) {
-            $skipped++
-            continue
-        }
-        $classified += [pscustomobject]@{ Kind = 'archive'; File = $null; Entry = $entry; Profile = $archiveProfile }
+    $isMp4 = { [System.IO.Path]::GetExtension($_.Entry.Path) -ieq '.mp4' }
+    foreach ($archive in @($sources | Where-Object $isMp4) + @($sources | Where-Object { -not (& $isMp4) })) {
+        $leaf = Split-Path -Leaf $archive.Entry.Path
+        $archiveProfile = Select-ProfileForFile -DisplayName "$leaf（$(Get-ArchiveLabel $archive)）"
+        if ($null -eq $archiveProfile) { $skipped++; continue }
+        $classified += [pscustomobject]@{ Archive = $archive; Profile = $archiveProfile }
     }
 
     $groupCounts = @{}
@@ -1012,107 +1001,29 @@ function Convert-ClassifiedSources {
         $counters[$key]++
         $width = ([string]$groupCounts[$key]).Length
         $newBase = "{0}_{1}" -f $item.Profile.Prefix, $counters[$key].ToString("D$width")
+        $entry = $item.Archive.Entry
+        $hidden = $item.Archive.Hidden
+        $oldLeaf = Split-Path -Leaf $entry.Path
 
-        if ($item.Kind -eq 'mp4') {
-            $desiredZipPath = Join-Path $item.File.DirectoryName ($newBase + ".zip")
-            $zipPath = Get-UniqueFilePath -FilePath $desiredZipPath
+        if ($hidden) {
+            $ext = [System.IO.Path]::GetExtension($oldLeaf)
+            if (-not $hidden.NeedCarve -and @('.zip', '.7z', '.rar') -notcontains $ext) { $ext = ".$($hidden.Kind)" }
+            $newPath = Get-UniqueFilePath -FilePath (Join-Path $entry.Dir ($newBase + $ext))
             try {
-                Rename-Item -LiteralPath $item.File.FullName -NewName (Split-Path -Leaf $zipPath) -ErrorAction Stop
-                Write-Host "[RENAME] $($item.File.Name) -> $(Split-Path -Leaf $zipPath) [$($item.Profile.Display)]" -ForegroundColor Green
+                Rename-Item -LiteralPath $entry.Path -NewName (Split-Path -Leaf $newPath) -ErrorAction Stop
+                Write-Host "[RENAME] $oldLeaf -> $(Split-Path -Leaf $newPath) [$($item.Profile.Display)]" -ForegroundColor Green
             } catch {
-                Write-Host "[ERROR] MP4 重命名失败: $($item.File.Name) - $_" -ForegroundColor Red
+                Write-Host "[ERROR] 重命名失败: $oldLeaf - $_" -ForegroundColor Red
             }
         } else {
-            # 失败时 Rename-ArchiveGroup 已输出错误并回滚，保留原名（步骤 1 会按未分类跳过，下次可重试）
-            $oldLeaf = Split-Path -Leaf $item.Entry.Path
-            $renamed = Rename-ArchiveGroup -Entry $item.Entry -NewBase $newBase
+            # 失败时 Rename-ArchiveGroup 已输出错误并回滚，保留原名（主流程会按未分类跳过，下次可重试）
+            $renamed = Rename-ArchiveGroup -Entry $entry -NewBase $newBase
             if ($null -ne $renamed) {
-                $newLeaf = $renamed.Base + $oldLeaf.Substring($item.Entry.Base.Length)
                 $volNote = if ($renamed.Count -gt 1) { "（整组 $($renamed.Count) 卷）" } else { "" }
-                Write-Host "[RENAME] $oldLeaf -> $newLeaf$volNote [$($item.Profile.Display)]" -ForegroundColor Green
+                Write-Host "[RENAME] $oldLeaf -> $($renamed.Base + $oldLeaf.Substring($entry.Base.Length))$volNote [$($item.Profile.Display)]" -ForegroundColor Green
             }
         }
     }
-}
-
-# 收集一个源目录的最终层任务：每个内层入口对应一个预创建的隔离临时目录 output\.__unpack_<编号名>_<档名>
-function Get-FinalLayerTasks {
-    param(
-        [Parameter(Mandatory)][string]$SourceDir,
-        [Parameter(Mandatory)][string]$FinalDir,
-        [Parameter(Mandatory)][string]$ArchiveKey
-    )
-
-    $entries = @(Get-ArchiveEntrypoints -RootDir $SourceDir)
-    if ($entries.Count -eq 0) { return @() }
-
-    New-DirectoryIfMissing -Path $Output
-    $tasks = @()
-    foreach ($entry in $entries) {
-        $baseName = Get-SafeFolderName -Name $entry.Base
-        $tmpTarget = Get-UniqueDirectoryPath -DirectoryPath (Join-Path $Output (".__unpack_" + (Split-Path -Leaf $FinalDir) + "_" + $baseName))
-        New-DirectoryIfMissing -Path $tmpTarget
-        $tasks += [pscustomobject]@{ Entry = $entry; TargetDir = $tmpTarget; ArchiveKey = $ArchiveKey; FinalDir = $FinalDir }
-    }
-    return @($tasks)
-}
-
-# 最终层收割：成功把全部内容移入编号目录、失败清理临时目录（串行，绝不并发）
-function Complete-FinalLayerResult {
-    param(
-        [Parameter(Mandatory)][pscustomobject]$Result,
-        [Parameter(Mandatory)][string]$LayerName
-    )
-
-    $leaf = Split-Path -Leaf $Result.Task.Entry.Path
-    if ($Result.Success) {
-        Move-ExtractedContentIntoNamedDir -TmpDir $Result.Task.TargetDir -TargetDir $Result.Task.FinalDir
-        Write-Host "  [OK] $LayerName 完成: $leaf" -ForegroundColor Green
-    } else {
-        Remove-FailedExtractionTemp -TmpDir $Result.Task.TargetDir
-        Write-Host "  [FAIL] $LayerName 失败: $leaf" -ForegroundColor Red
-    }
-}
-
-function Get-ResumableStage0Jobs {
-    param([object[]]$ExistingJobs = @())
-
-    if (-not (Test-Path -LiteralPath $Output0)) { return @() }
-
-    $knownStage0Dirs = @{}
-    foreach ($job in @($ExistingJobs | Where-Object { $_.Success })) {
-        if ($job.Stage0Dir) { $knownStage0Dirs[(Get-NormalizedPath -Path $job.Stage0Dir)] = $true }
-    }
-
-    $resumedJobs = @()
-    foreach ($groupKey in @('FLYYZ', 'yecgaa')) {
-        $groupRoot = Join-Path $Output0 $groupKey
-        if (-not (Test-Path -LiteralPath $groupRoot)) { continue }
-
-        foreach ($dir in @(Get-ChildItem -LiteralPath $groupRoot -Directory -Force -ErrorAction SilentlyContinue)) {
-            $dirKey = Get-NormalizedPath -Path $dir.FullName
-            if ($knownStage0Dirs.ContainsKey($dirKey)) { continue }
-            if (@(Get-ArchiveEntrypoints -RootDir $dir.FullName).Count -eq 0) { continue }
-
-            Write-Host "[RESUME] output0\$groupKey\$($dir.Name)" -ForegroundColor Cyan
-            $resumedJobs += [pscustomobject]@{
-                Success   = $true
-                Profile   = $Profiles[$groupKey]
-                Source    = $null
-                Stage0Dir = $dir.FullName
-                Name      = $dir.Name
-                CleanupEntries = @()
-                Resumed   = $true
-            }
-        }
-    }
-
-    return @($resumedJobs)
-}
-
-function Get-ArchiveEntryCleanupKey {
-    param([Parameter(Mandatory)][pscustomobject]$Entry)
-    return "{0}|{1}" -f $Entry.Type, (Get-NormalizedPath -Path $Entry.Path)
 }
 
 # 跨链分卷重组：有的来源打包法是「内层先切分卷（zip/7z/rar 各式），再把每一卷单独包一层
@@ -1240,42 +1151,6 @@ function Merge-SplitVolumeGroups {
     return @($Jobs | Where-Object { -not $removedDirs.Contains((Get-NormalizedPath $_.Stage0Dir)) })
 }
 
-function Invoke-CompletedChainCleanup {
-    param([object[]]$Chains)
-
-    if (-not $DeleteFlag) {
-        Write-Host "跳过链路源文件清理（KeepFiles 已启用）" -ForegroundColor Gray
-        return
-    }
-
-    $completedChains = @($Chains | Where-Object { $_.Success })
-    if ($completedChains.Count -eq 0) {
-        Write-Host "没有完整成功的链路需要清理" -ForegroundColor Gray
-        return
-    }
-
-    Write-Host "`n清理完整成功的解压链..." -ForegroundColor Yellow
-    Write-Host "----------------------------------------"
-
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $deletedCount = 0
-    foreach ($chain in $completedChains) {
-        $entries = @($chain.CleanupEntries | Where-Object { $null -ne $_ })
-        if ($entries.Count -eq 0) { continue }
-        Write-Host "[CHAIN OK] $($chain.Name) -> 清理 $($entries.Count) 个压缩包入口" -ForegroundColor Green
-        foreach ($entry in $entries) {
-            $key = Get-ArchiveEntryCleanupKey -Entry $entry
-            if (-not $seen.Add($key)) { continue }
-            $leaf = Split-Path -Leaf $entry.Path
-            if (Remove-ArchiveGroup -Entry $entry) {
-                Write-Host "  [DELETE] $leaf" -ForegroundColor DarkGray
-                $deletedCount++
-            }
-        }
-    }
-    Write-Host "  [OK] 已清理 $deletedCount 个链路压缩包入口" -ForegroundColor Green
-}
-
 function Remove-EmptyDirs {
     param(
         [Parameter(Mandatory)][string]$Root,
@@ -1323,18 +1198,747 @@ function Remove-EmptyDirs {
     if ($count -gt 0) { Write-Host "  [OK] 清理了 $count 个空文件夹" -ForegroundColor Green }
 }
 
-function Remove-IntermediateDirsIfEmpty {
-    param([string[]]$Dirs)
-    foreach ($dir in $Dirs) {
-        if (-not (Test-Path -LiteralPath $dir)) { continue }
-        $remainingFiles = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue)
-        if ($remainingFiles.Count -eq 0) {
-            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
-            Write-Host "  [OK] 已删除中间目录: $(Split-Path -Leaf $dir)" -ForegroundColor Green
+# ==================== 循环解压引擎（以 auto.ps1 为准，其他脚本里是它的副本） ====================
+# 本身就是压缩包结构、但不该拆开的正常文件
+$NeverUnpackExt = @(
+    '.docx', '.docm', '.dotx', '.xlsx', '.xlsm', '.xlsb', '.xltx', '.pptx', '.pptm', '.ppsx', '.vsdx',
+    '.doc', '.xls', '.ppt', '.odt', '.ods', '.odp', '.epub', '.pdf', '.cbz', '.cbr', '.cb7',
+    '.crx', '.xpi', '.nex', '.vsix', '.nupkg', '.whl', '.egg', '.kmz', '.3mf', '.usdz', '.sketch',
+    '.osz', '.osk', '.mcpack', '.mcworld', '.mcaddon', '.mrpack', '.pk3', '.love'
+)
+# 出现这些程序/游戏数据文件，说明已经是最终内容，不再往下拆
+$ProgramExt = @(
+    '.exe', '.dll', '.so', '.dylib', '.msi', '.msix', '.appx', '.msixbundle', '.appxbundle', '.sys', '.com', '.scr',
+    '.apk', '.apks', '.xapk', '.aab', '.ipa', '.jar', '.war', '.pak', '.rpa', '.rpyc', '.xp3', '.pck',
+    '.assets', '.ress', '.unity3d', '.ucas', '.utoc', '.rgssad', '.rgss2a', '.rgss3a', '.rvdata2'
+)
+$ImageExt = @('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp')
+
+function Read-StreamBytes {
+    param([Parameter(Mandatory)][System.IO.Stream]$Stream, [long]$Position, [int]$Count)
+    $n = [int][Math]::Max(0, [Math]::Min([long]$Count, $Stream.Length - $Position))
+    $buf = New-Object byte[] $n
+    $Stream.Position = $Position
+    $read = 0
+    while ($read -lt $n) {
+        $k = $Stream.Read($buf, $read, $n - $read)
+        if ($k -le 0) { break }
+        $read += $k
+    }
+    return , $buf
+}
+
+# 大端整数（mp4 / mkv 的长度字段）
+function ConvertFrom-BigEndian {
+    param([byte[]]$Bytes, [int]$Offset, [int]$Count)
+    $v = [long]0
+    for ($i = 0; $i -lt $Count; $i++) { $v = $v * 256 + $Bytes[$Offset + $i] }
+    return $v
+}
+
+# Latin1 字节与字符一一映射，可直接用字符串方法比较和检索字节签名
+$Latin1 = [System.Text.Encoding]::GetEncoding(28591)
+$Sig7z  = "7z" + [char]0xBC + [char]0xAF + "'" + [char]0x1C
+$SigRar = "Rar!" + [char]0x1A + [char]0x07
+$SigZip = "PK" + [char]3 + [char]4
+
+function Get-ArchiveMagic {
+    param([byte[]]$Bytes, [int]$Offset = 0)
+    if ($null -eq $Bytes -or $Bytes.Length -lt $Offset + 6) { return $null }
+    $s = $Latin1.GetString($Bytes, $Offset, 6)
+    if ($s -ceq $Sig7z) { return '7z' }
+    if ($s -ceq $SigRar) { return 'rar' }
+    if ($s.StartsWith($SigZip, [System.StringComparison]::Ordinal)) { return 'zip' }
+    return $null
+}
+
+# 在 mkv 里找附件形式的压缩包：依次走 Segment 的子元素，定位 Attachments -> AttachedFile -> FileData。
+# mkvmerge 把附件放在视频数据之前，zip 的尾部目录离文件末尾很远，WinRAR 打不开，必须切出来。
+function Find-MkvAttachment {
+    param([Parameter(Mandatory)][System.IO.Stream]$Stream)
+
+    $readElement = {
+        param([long]$Pos)
+        $b = Read-StreamBytes -Stream $Stream -Position $Pos -Count 12
+        if ($b.Length -lt 2 -or $b[0] -eq 0) { return $null }
+        $idLen = 1; $mask = 0x80
+        while (-not ($b[0] -band $mask)) { $mask = $mask -shr 1; $idLen++ }
+        if ($idLen -gt 4 -or $b.Length -le $idLen -or $b[$idLen] -eq 0) { return $null }
+        $szLen = 1; $mask = 0x80
+        while (-not ($b[$idLen] -band $mask)) { $mask = $mask -shr 1; $szLen++ }
+        if ($b.Length -lt $idLen + $szLen) { return $null }
+        $size = [long]($b[$idLen] -band ($mask - 1)); $allOnes = ($size -eq $mask - 1)
+        for ($i = 1; $i -lt $szLen; $i++) { $x = $b[$idLen + $i]; $size = $size * 256 + $x; if ($x -ne 255) { $allOnes = $false } }
+        $data = $Pos + $idLen + $szLen
+        # 全 1 表示长度未知（直播流），按延伸到文件末尾处理
+        if ($allOnes) { $size = $Stream.Length - $data }
+        return [pscustomobject]@{ Id = (ConvertFrom-BigEndian $b 0 $idLen); Data = $data; Size = $size; End = $data + $size }
+    }
+
+    $ebml = & $readElement 0
+    if ($null -eq $ebml) { return $null }
+    $segment = & $readElement $ebml.End
+    if ($null -eq $segment -or $segment.Id -ne 0x18538067) { return $null }
+
+    $pos = $segment.Data
+    while ($pos -lt $Stream.Length) {
+        $el = & $readElement $pos
+        if ($null -eq $el) { return $null }
+        if ($el.Id -eq 0x1941A469) {
+            $filePos = $el.Data
+            while ($filePos -lt $el.End) {
+                $file = & $readElement $filePos
+                if ($null -eq $file) { return $null }
+                $subPos = $file.Data
+                while ($file.Id -eq 0x61A7 -and $subPos -lt $file.End) {
+                    $sub = & $readElement $subPos
+                    if ($null -eq $sub) { return $null }
+                    if ($sub.Id -eq 0x465C) {
+                        $kind = Get-ArchiveMagic (Read-StreamBytes -Stream $Stream -Position $sub.Data -Count 8)
+                        if ($kind) { return [pscustomobject]@{ Kind = $kind; Offset = $sub.Data; Length = $sub.Size; How = 'mkv 附件'; NeedCarve = $true } }
+                    }
+                    $subPos = $sub.End
+                }
+                $filePos = $file.End
+            }
+        }
+        $pos = $el.End
+    }
+    return $null
+}
+
+# 只看内容判断文件是否是（或藏着）压缩包。返回 Kind(zip/7z/rar)、Offset/Length（压缩包所在区间）、
+# How（识别依据）、NeedCarve（WinRAR 无法直接打开，需先切出来）；不是压缩包返回 $null。
+function Get-HiddenArchive {
+    param([Parameter(Mandatory)][string]$Path, [switch]$ScanImage)
+
+    $fs = $null
+    try {
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -lt 22) { return $null }
+        $head = Read-StreamBytes -Stream $fs -Position 0 -Count 16
+
+        # 1) 开头就是压缩包：正常压缩包，或只改了后缀
+        $kind = Get-ArchiveMagic $head
+        if ($kind) { return [pscustomobject]@{ Kind = $kind; Offset = [long]0; Length = $fs.Length; How = '文件头'; NeedCarve = $false } }
+
+        # 2) mp4：逐个走顶层原子，看 free 原子里（zarchiver 模式）或最后一个原子之后（直接拼接）有没有压缩包
+        if ($head.Length -ge 12 -and $Latin1.GetString($head, 4, 4) -ceq 'ftyp') {
+            $pos = [long]0
+            while ($pos + 8 -le $fs.Length) {
+                $a = Read-StreamBytes -Stream $fs -Position $pos -Count 24
+                $size = ConvertFrom-BigEndian $a 0 4; $hdr = 8
+                if ($size -eq 1 -and $a.Length -ge 16) { $size = ConvertFrom-BigEndian $a 8 8; $hdr = 16 }
+                elseif ($size -eq 0) { $size = $fs.Length - $pos }
+                $type = $Latin1.GetString($a, 4, 4)
+                if ($size -lt $hdr -or $pos + $size -gt $fs.Length -or $type -cnotmatch '^[\x20-\x7e\xa9]{4}$') { break }
+                if ($type -ceq 'free' -or $type -ceq 'skip') {
+                    $kind = Get-ArchiveMagic $a $hdr
+                    # 正好在文件末尾时 zip 的尾部目录也在末尾，WinRAR 能直接打开，不必切
+                    if ($kind) {
+                        $atEnd = ($pos + $size -eq $fs.Length) -and $kind -eq 'zip'
+                        return [pscustomobject]@{ Kind = $kind; Offset = $pos + $hdr; Length = $size - $hdr; How = 'mp4 free 原子'; NeedCarve = (-not $atEnd) }
+                    }
+                }
+                $pos += $size
+            }
+            if ($pos + 8 -lt $fs.Length) {
+                $kind = Get-ArchiveMagic (Read-StreamBytes -Stream $fs -Position $pos -Count 8)
+                if ($kind) { return [pscustomobject]@{ Kind = $kind; Offset = $pos; Length = $fs.Length - $pos; How = 'mp4 末尾'; NeedCarve = ($kind -ne 'zip') } }
+            }
+        }
+
+        # 3) mkv 附件
+        if ((ConvertFrom-BigEndian $head 0 4) -eq 0x1A45DFA3) {
+            $hit = Find-MkvAttachment -Stream $fs
+            if ($hit) { return $hit }
+        }
+
+        # 4) 末尾有 zip 尾部目录（EOCD），且它指向的中央目录确实存在——双重校验，避免偶然出现的 4 字节误判
+        $n = [int][Math]::Min($fs.Length, 65557)
+        $tailPos = $fs.Length - $n
+        $tail = Read-StreamBytes -Stream $fs -Position $tailPos -Count $n
+        $text = $Latin1.GetString($tail)
+        $eocd = "PK" + [char]5 + [char]6; $loc64 = "PK" + [char]6 + [char]7; $cdSig = "PK" + [char]1 + [char]2
+        $i = $text.Length
+        while ($i -gt 0) {
+            $i = $text.LastIndexOf($eocd, $i - 1, [System.StringComparison]::Ordinal)
+            if ($i -lt 0) { break }
+            if ($i + 22 -gt $n) { continue }
+            $cdSize = [long][BitConverter]::ToUInt32($tail, $i + 12)
+            $cdOffset = [long][BitConverter]::ToUInt32($tail, $i + 16)
+            if ($i -ge 20 -and $text.Substring($i - 20, 4) -ceq $loc64) {
+                return [pscustomobject]@{ Kind = 'zip'; Offset = [long]-1; Length = [long]-1; How = '末尾 zip64'; NeedCarve = $false }
+            }
+            $cdPos = $tailPos + $i - $cdSize
+            if ($cdSize -ge 46 -and $cdPos -ge 0 -and $cdPos - $cdOffset -ge 0 -and
+                $Latin1.GetString((Read-StreamBytes -Stream $fs -Position $cdPos -Count 4)) -ceq $cdSig) {
+                $start = $cdPos - $cdOffset
+                return [pscustomobject]@{ Kind = 'zip'; Offset = $start; Length = $fs.Length - $start; How = '末尾 zip'; NeedCarve = $false }
+            }
+        }
+
+        # 5) 图片后面拼接 rar / 7z：尾部没有可查的标记，只能在前 16MB 里找签名
+        if ($ScanImage) {
+            $text = $Latin1.GetString((Read-StreamBytes -Stream $fs -Position 0 -Count (16MB)))
+            foreach ($pair in @(@('rar', $SigRar), @('7z', $Sig7z))) {
+                $at = $text.IndexOf($pair[1], [System.StringComparison]::Ordinal)
+                if ($at -gt 0) { return [pscustomobject]@{ Kind = $pair[0]; Offset = [long]$at; Length = $fs.Length - $at; How = '图片末尾'; NeedCarve = $true } }
+            }
+        }
+        return $null
+    } catch {
+        Write-Host "[WARN] 无法读取，按普通文件处理: $(Split-Path -Leaf $Path) - $($_.Exception.Message)" -ForegroundColor Yellow
+        return $null
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+# 分卷组成员的文件名模式；单文件压缩包返回 $null。
+function Get-ArchiveGroupPattern {
+    param([Parameter(Mandatory)][pscustomobject]$Entry)
+    $base = [regex]::Escape($Entry.Base)
+    switch -Regex ($Entry.Type) {
+        '^(zip-z|zip-z01)$' { return "^$base\.(z\d+|zip)$" }
+        '^(zip|7z)-001$'    { return "^$base\.$(($Entry.Type -split '-')[0])\.\d+$" }
+        '^rar-part$'        { return "^$base\.part\d+\.rar$" }
+        '^rar-r00$'         { return "^$base\.(r\d\d|rar)$" }
+    }
+    return $null
+}
+
+# 把一批文件分成四类：Archives（可解的压缩包 / 分卷组）、Others（普通文件）、Orphans（缺首卷的分卷）、
+# HasProgram（含程序文件）。StopOnProgram：发现程序文件就不再逐个识别内容（最终内容可能有上万个文件）。
+function Get-LayerInfo {
+    param([Parameter(Mandatory)][string]$RootDir, [string[]]$ExcludeDirs = @(), [switch]$StopOnProgram)
+
+    $files = @(Get-FilesWithPrunedDirs -RootDir $RootDir -ExcludeDirs $ExcludeDirs)
+    $info = [pscustomobject]@{
+        Archives = New-Object 'System.Collections.Generic.List[object]'; ArchiveBytes = [long]0
+        Others   = New-Object 'System.Collections.Generic.List[object]'; OtherBytes   = [long]0
+        Orphans  = New-Object 'System.Collections.Generic.List[object]'
+        HasProgram = @($files | Where-Object { $ProgramExt -contains $_.Extension }).Count -gt 0
+    }
+    if ($StopOnProgram -and $info.HasProgram) { return $info }
+
+    # 标准命名的分卷按组处理：整组只算一个入口
+    $grouped = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in @(Get-ArchiveEntrypoints -RootDir $RootDir -ExcludeDirs $ExcludeDirs)) {
+        $pattern = Get-ArchiveGroupPattern -Entry $entry
+        if (-not $pattern) { continue }
+        foreach ($f in $files) {
+            if ($f.DirectoryName -ieq $entry.Dir -and $f.Name -match $pattern -and $grouped.Add($f.FullName)) { $info.ArchiveBytes += $f.Length }
+        }
+        $info.Archives.Add([pscustomobject]@{ Entry = $entry; Hidden = $null })
+    }
+
+    # 图片数量多时（漫画、图集）不逐张扫描签名，避免把整批图片读一遍
+    $scanImages = @($files | Where-Object { $ImageExt -contains $_.Extension }).Count -le 50
+    foreach ($f in $files) {
+        if ($grouped.Contains($f.FullName)) { continue }
+        if ($f.Name -match '\.(z\d{2,}|(zip|7z)\.\d{3}|part\d+\.rar|r\d\d)$') { $info.Orphans.Add($f); continue }
+
+        $hidden = $null
+        if ($NeverUnpackExt -notcontains $f.Extension -and $ProgramExt -notcontains $f.Extension) {
+            $hidden = Get-HiddenArchive -Path $f.FullName -ScanImage:($scanImages -and $ImageExt -contains $f.Extension)
+            # 后缀是压缩包但内容认不出（多半已损坏）：仍按压缩包去解，失败才能保住源文件
+            if (-not $hidden -and @('.zip', '.7z', '.rar') -contains $f.Extension) {
+                $hidden = [pscustomobject]@{ Kind = $f.Extension.TrimStart('.').ToLowerInvariant(); Offset = [long]0; Length = $f.Length; How = '后缀'; NeedCarve = $false }
+            }
+        }
+        if ($hidden) {
+            $entry = [pscustomobject]@{ Path = $f.FullName; Type = $hidden.Kind; Dir = $f.DirectoryName; Base = ($f.BaseName -replace '(?<=.)\.(zip|7z|rar)$', '') }
+            $info.Archives.Add([pscustomobject]@{ Entry = $entry; Hidden = $hidden })
+            $info.ArchiveBytes += $f.Length
         } else {
-            Write-Host "  [KEEP] $(Split-Path -Leaf $dir) 仍有文件，保留以供排查" -ForegroundColor Yellow
+            $info.Others.Add($f)
+            $info.OtherBytes += $f.Length
         }
     }
+
+    # 按目录里的顺序排列（上面是先分卷组、后单文件）
+    if ($info.Archives.Count -gt 1) {
+        $order = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::OrdinalIgnoreCase)
+        for ($i = 0; $i -lt $files.Count; $i++) { $order[$files[$i].FullName] = $i }
+        $sorted = @($info.Archives | Sort-Object { $order[$_.Entry.Path] })
+        $info.Archives.Clear()
+        foreach ($a in $sorted) { $info.Archives.Add($a) }
+    }
+    return $info
+}
+
+# 这一层是否只是"包装"（应继续往下解）：有压缩包、没有程序文件，且其余文件占比不到一成
+# （或总共不足 1MB，即说明文字、网址快捷方式之类）。
+# Known：还没到该来源固有的层数，已知里面就是压缩包，见到就解；唯一例外是含程序文件且压缩包不到一半，
+# 说明这次少包了一层，眼前的已经是软件/游戏本体。
+function Test-WrapperLayer {
+    param([Parameter(Mandatory)][pscustomobject]$Info, [switch]$Known)
+    if ($Info.Archives.Count -eq 0) { return $false }
+    if ($Known) { return -not $Info.HasProgram -or $Info.ArchiveBytes -ge $Info.OtherBytes }
+    if ($Info.HasProgram) { return $false }
+    return ($Info.OtherBytes -le 1MB) -or ($Info.OtherBytes -le 0.1 * ($Info.ArchiveBytes + $Info.OtherBytes))
+}
+
+# 找出工作目录里的全部来源压缩包。
+# SkipProgramDirs：子文件夹里直接放着程序文件的，视为已经解好的软件/游戏，不拆其中的普通压缩包（工作目录本身不受此限）；
+# 伪装成视频/图片的仍照常处理。ReportVideo：没藏压缩包的 .mp4 逐个提示。
+function Get-SourceArchives {
+    param([string[]]$ExcludeDirs = @(), [switch]$SkipProgramDirs, [switch]$ReportVideo)
+
+    $scan = Get-LayerInfo -RootDir $WorkDir -ExcludeDirs $ExcludeDirs
+    foreach ($f in $scan.Orphans) { Write-Host "[WARN] 分卷缺少首卷，忽略: $($f.Name)" -ForegroundColor Yellow }
+    if ($ReportVideo) {
+        foreach ($f in $scan.Others) { if ($f.Extension -ieq '.mp4') { Write-Host "[SKIP] $($f.Name)：里面没有发现压缩包，视为普通视频" -ForegroundColor DarkGray } }
+    }
+
+    $programDirs = @()
+    if ($SkipProgramDirs -and $scan.HasProgram) {
+        $rootNorm = Get-NormalizedPath $WorkDir
+        $programDirs = @(Get-FilesWithPrunedDirs -RootDir $WorkDir -ExcludeDirs $ExcludeDirs | Where-Object { $ProgramExt -contains $_.Extension } |
+            ForEach-Object { Get-NormalizedPath $_.DirectoryName } | Where-Object { $_ -ine $rootNorm } | Sort-Object -Unique)
+    }
+    foreach ($archive in $scan.Archives) {
+        $ext = [System.IO.Path]::GetExtension($archive.Entry.Path)
+        $disguised = $ext -ieq '.mp4' -or $ext -ieq '.mkv' -or $ImageExt -contains $ext -or
+            ($archive.Hidden -and $archive.Hidden.How -ne '文件头' -and $archive.Hidden.How -ne '后缀')
+        if (-not $disguised) {
+            $dirNorm = Get-NormalizedPath $archive.Entry.Dir
+            $hit = $programDirs | Where-Object { $dirNorm -ieq $_ -or $dirNorm.StartsWith($_ + '\', [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if ($hit) {
+                Write-Host "[SKIP] $(Split-Path -Leaf $archive.Entry.Path)：所在文件夹含程序文件，视为现成内容（要解它请移到工作目录下）" -ForegroundColor DarkGray
+                continue
+            }
+        }
+        $archive
+    }
+}
+
+function Get-ArchiveLabel {
+    param([Parameter(Mandatory)][pscustomobject]$Archive)
+    if ($Archive.Hidden) { return "$($Archive.Hidden.Kind)，$($Archive.Hidden.How)" }
+    return Get-EntryLabel -Entry $Archive.Entry
+}
+
+# ==================== 解压链 ====================
+# 一个源文件（或分卷组）一条链。分卷被分别包进多个源时，相关的链会合并，MergedInto 指向宿主链。
+# Root：中间目录的上级，链目录在其下新建；Dir：直接使用已有目录（续跑）。
+# KnownDepth：该来源固有的层数（0 = 未知）；Passwords：只试这些密码（$null = 用全局密码表）。
+function New-Chain {
+    param(
+        [Parameter(Mandatory)][string]$Base, [string]$Root, [string]$Dir, [pscustomobject]$Archive,
+        [string[]]$Passwords, [int]$KnownDepth = 0, [string[]]$JunkFiles = @()
+    )
+    if (-not $Dir) {
+        $Dir = Get-UniqueDirectoryPath -DirectoryPath (Join-Path $Root (Get-SafeFolderName -Name $Base))
+        New-DirectoryIfMissing -Path $Dir
+    }
+    return [pscustomobject]@{
+        Name = (Split-Path -Leaf $Dir); Base = $Base; Dirs = @($Dir); Seq = 0; Leafs = 0; MergedInto = $null
+        Sources = @(if ($Archive) { [pscustomobject]@{ Entry = $Archive.Entry; OriginalName = $null } }); Failures = @()
+        Passwords = $(if ($PSBoundParameters.ContainsKey('Passwords')) { , $Passwords }); KnownDepth = $KnownDepth; JunkFiles = $JunkFiles
+        FinalDir = $null
+    }
+}
+
+function Resolve-Chain {
+    param([Parameter(Mandatory)][pscustomobject]$Chain)
+    while ($null -ne $Chain.MergedInto) { $Chain = $Chain.MergedInto }
+    return $Chain
+}
+
+function Join-Chain {
+    param([Parameter(Mandatory)][pscustomobject]$HostChain, [Parameter(Mandatory)][pscustomobject]$Other)
+    $h = Resolve-Chain $HostChain; $o = Resolve-Chain $Other
+    if ([object]::ReferenceEquals($h, $o)) { return }
+    $h.Dirs += $o.Dirs; $h.Sources += $o.Sources; $h.Failures += $o.Failures; $h.Leafs += $o.Leafs
+    $o.MergedInto = $h
+}
+
+function New-ChainSubDir {
+    param([Parameter(Mandatory)][pscustomobject]$Chain)
+    $Chain.Seq++
+    $dir = Get-UniqueDirectoryPath -DirectoryPath (Join-Path $Chain.Dirs[0] ([string]$Chain.Seq))
+    New-DirectoryIfMissing -Path $dir
+    return $dir
+}
+
+function New-WorkItem {
+    param([Parameter(Mandatory)][pscustomobject]$Chain, [Parameter(Mandatory)][pscustomobject]$Archive, [int]$Depth = 1, [pscustomobject]$Layer, [bool]$Multi)
+    # Layer：所在的那一层；Multi：固有层数之外的某一层有多个压缩包，落位时要分开放
+    return [pscustomobject]@{
+        Chain = $Chain; Depth = $Depth; Entry = $Archive.Entry; Hidden = $Archive.Hidden; Layer = $Layer; Multi = $Multi
+        ExtractEntry = $null; CarvedPath = $null; OutDir = $null; OriginalName = $null; ExitCode = $null
+        Tried = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+        Error = $null; NeedPassword = $false
+    }
+}
+
+# 让 WinRAR 能打开：需要切的切出来（写到链目录，不动原文件），藏在末尾的 zip 改成 .zip 后缀（源文件失败时会恢复原名）。
+function Initialize-WorkItem {
+    param([Parameter(Mandatory)][pscustomobject]$Item)
+
+    if ($null -ne $Item.ExtractEntry) { return }
+    $entry = $Item.Entry; $hidden = $Item.Hidden
+    if ($hidden -and $hidden.NeedCarve) {
+        $chain = Resolve-Chain $Item.Chain
+        $cut = Join-Path (New-ChainSubDir $chain) ($entry.Base + "." + $hidden.Kind)
+        Write-Host "[CARVE] $(Split-Path -Leaf $entry.Path)（$($hidden.How)）-> 切出 $($hidden.Kind)，$('{0:N1}' -f ($hidden.Length / 1MB)) MB" -ForegroundColor Cyan
+        $Item.CarvedPath = $cut
+        $in = $null; $out = $null
+        try {
+            $in = [System.IO.File]::OpenRead($entry.Path)
+            $out = [System.IO.File]::Create($cut)
+            $in.Position = $hidden.Offset
+            $buf = New-Object byte[] (4MB)
+            $left = [long]$hidden.Length
+            while ($left -gt 0) {
+                $k = $in.Read($buf, 0, [int][Math]::Min([long]$buf.Length, $left))
+                if ($k -le 0) { break }
+                $out.Write($buf, 0, $k)
+                $left -= $k
+            }
+        } finally {
+            if ($null -ne $out) { $out.Dispose() }
+            if ($null -ne $in) { $in.Dispose() }
+        }
+        $Item.ExtractEntry = [pscustomobject]@{ Path = $cut; Type = $hidden.Kind; Dir = (Split-Path -Parent $cut); Base = $entry.Base }
+        return
+    }
+
+    if ($hidden -and $hidden.How -ne '文件头' -and [System.IO.Path]::GetExtension($entry.Path) -ine ".$($hidden.Kind)") {
+        $oldName = Split-Path -Leaf $entry.Path
+        $newPath = Get-UniqueFilePath -FilePath (Join-Path $entry.Dir ($entry.Base + ".zip"))
+        Rename-Item -LiteralPath $entry.Path -NewName (Split-Path -Leaf $newPath) -ErrorAction Stop
+        $entry.Path = $newPath
+        $Item.OriginalName = $oldName
+        if ($Item.Depth -eq 1) {
+            foreach ($s in $Item.Chain.Sources) { if ([object]::ReferenceEquals($s.Entry, $entry)) { $s.OriginalName = $oldName } }
+        }
+        Write-Host "[RENAME] $oldName -> $(Split-Path -Leaf $newPath)（$($hidden.How)）" -ForegroundColor Green
+    }
+    $Item.ExtractEntry = $entry
+}
+
+# ==================== 密码 ====================
+$script:PasswordOrder = New-Object 'System.Collections.Generic.List[string]'
+function Add-PasswordCandidate {
+    param([string[]]$Values, [switch]$First)
+    foreach ($v in $Values) {
+        if ([string]::IsNullOrWhiteSpace($v)) { continue }
+        if ($First) { [void]$script:PasswordOrder.Remove($v); $script:PasswordOrder.Insert(0, $v) }
+        elseif (-not $script:PasswordOrder.Contains($v)) { $script:PasswordOrder.Add($v) }
+    }
+}
+
+# 对一批压缩包逐轮试密码：每轮各取一个没试过的密码并行解压，失败的进入下一轮。
+# 使用全局密码表时，成功过的密码提到最前，同一批资源通常第二个起就一次命中。结果写回 OutDir / Error / NeedPassword。
+function Invoke-PasswordTrial {
+    param([object[]]$Items = @())
+
+    # 这些退出码与密码无关：5 写盘失败（多为空间不足）、6 打不开（多为缺分卷）、8 内存不足、9 无法创建文件、255 用户中止
+    $fatal = @{ 5 = '写入失败（磁盘空间不足？）'; 6 = '无法打开（缺少分卷或文件被占用）'; 8 = '内存不足'; 9 = '无法创建文件（磁盘空间不足或无权限？）'; 255 = '用户中止' }
+    $pending = @($Items)
+    $round = 0
+    while ($pending.Count -gt 0) {
+        $round++
+        $tasks = @()
+        foreach ($item in $pending) {
+            $chain = Resolve-Chain $item.Chain
+            $candidates = if ($null -ne $chain.Passwords) { $chain.Passwords } else { $script:PasswordOrder }
+            $pw = $candidates | Where-Object { -not $item.Tried.Contains($_) } | Select-Object -First 1
+            if ($null -eq $pw) {
+                $item.NeedPassword = $true
+                $item.Error = "$(if ($item.Tried.Count -gt 1) { '所有密码都' })解不开（密码不对，或文件已损坏）"
+                continue
+            }
+            [void]$item.Tried.Add($pw)
+            $tasks += [pscustomobject]@{ Entry = $item.ExtractEntry; TargetDir = (New-ChainSubDir $chain); ArchiveKey = $pw; Item = $item }
+        }
+
+        $retry = @()
+        # 第一轮照常显示 [EXTRACT]，其余提示（逐个密码的失败信息、后续各轮）不刷屏；进度条不受影响
+        $results = @(Invoke-ExtractionBatch -Tasks $tasks -ThrottleLimit $Parallel 6>&1 | ForEach-Object {
+            if ($_ -isnot [System.Management.Automation.InformationRecord]) { $_ }
+            elseif ($round -eq 1 -and "$_".StartsWith('[EXTRACT]', [System.StringComparison]::Ordinal)) { Write-Host "$_" -ForegroundColor Yellow }
+        })
+        foreach ($r in $results) {
+            $item = $r.Task.Item
+            if ($r.Success) {
+                $item.OutDir = $r.Task.TargetDir
+                if ($null -eq (Resolve-Chain $item.Chain).Passwords) { Add-PasswordCandidate -Values $r.Task.ArchiveKey -First }
+                $note = if ($item.Tried.Count -gt 1) { "（第 $($item.Tried.Count) 个密码: $($r.Task.ArchiveKey)）" } else { "" }
+                Write-Host "  [OK] $(Split-Path -Leaf $item.Entry.Path)$note" -ForegroundColor Green
+                continue
+            }
+            Remove-Item -LiteralPath $r.Task.TargetDir -Recurse -Force -ErrorAction SilentlyContinue
+            $item.ExitCode = $r.ExitCode
+            if ($null -ne $r.ExitCode -and $fatal.ContainsKey([int]$r.ExitCode)) { $item.Error = $fatal[[int]$r.ExitCode] }
+            else { $retry += $item }
+        }
+        $pending = $retry
+    }
+}
+
+# ==================== 循环主体 ====================
+# 把一层的内容作为最终内容落位。各脚本自己的 Move-FinalContent 决定放到哪里。
+function Add-FinalContent {
+    param([Parameter(Mandatory)][pscustomobject]$Node)
+
+    $chain = Resolve-Chain $Node.Chain
+    if ($Node.Depth -lt $chain.KnownDepth) {
+        Write-Host "  [NOTE] $($Node.Base): 只解了 $($Node.Depth) 层就到了最终内容（该来源通常 $($chain.KnownDepth) 层），请留意" -ForegroundColor Yellow
+    }
+    try {
+        New-DirectoryIfMissing -Path $Output
+        Write-Host "  [DONE] $($Node.Base) -> output" -ForegroundColor Green
+        Move-FinalContent -Node $Node -Chain $chain
+        $chain.Leafs++
+    } catch {
+        $chain.Failures += "$($Node.Base): 移动到 output 失败 - $($_.Exception.Message)"
+        Write-Host "  [FAIL] $($Node.Base): 移动到 output 失败 - $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+# 判断每个产物目录是继续解还是落位，返回下一层要解的压缩包。
+function Resolve-LayerOutput {
+    param([object[]]$Nodes = @())
+
+    foreach ($node in $Nodes) {
+        $chain = Resolve-Chain $node.Chain
+        foreach ($f in @(Get-FilesWithPrunedDirs -RootDir $node.Stage0Dir | Where-Object { $chain.JunkFiles -contains $_.Name })) {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
+            Write-Host "  [DELETE] 广告文件: $($f.Name)" -ForegroundColor DarkGray
+        }
+
+        $known = $node.Depth -lt $chain.KnownDepth
+        # 已达到固有层数：再往下是"能解就多解"，遇到缺卷、超限等情况就原样保留，不算失败
+        $extra = $chain.KnownDepth -gt 0 -and -not $known
+        $info = Get-LayerInfo -RootDir $node.Stage0Dir -StopOnProgram:(-not $known)
+        if ($info.Orphans.Count -gt 0 -and -not $extra) {
+            $chain.Failures += "$($node.Base): 分卷不全，缺少首卷（$($info.Orphans[0].Name) 等 $($info.Orphans.Count) 个）"
+            Write-Host "  [FAIL] $($node.Base): 分卷不全，缺少首卷" -ForegroundColor Red
+            continue
+        }
+        if ($info.Orphans.Count -eq 0 -and (Test-WrapperLayer -Info $info -Known:$known)) {
+            if ($node.Depth -lt $MaxDepth) {
+                $node | Add-Member -NotePropertyName ItemCount -NotePropertyValue $info.Archives.Count -Force
+                $multi = $node.Multi -or ($extra -and $info.Archives.Count -gt 1)
+                foreach ($archive in $info.Archives) { New-WorkItem -Chain $chain -Archive $archive -Depth ($node.Depth + 1) -Layer $node -Multi $multi }
+                continue
+            }
+            if (-not $extra) {
+                $chain.Failures += "$($node.Base): 已解 $($node.Depth) 层仍是压缩包，达到上限（可用 -MaxDepth 调大）"
+                Write-Host "  [FAIL] $($node.Base): 达到 $MaxDepth 层上限" -ForegroundColor Red
+                continue
+            }
+        }
+
+        # 含程序文件时可能没有逐个识别内容，按后缀数一下即可
+        $inside = $info.Archives.Count
+        if ($info.HasProgram) { $inside = @(Get-FilesWithPrunedDirs -RootDir $node.Stage0Dir | Where-Object { $_.Name -match '\.(zip|7z|rar|(zip|7z)\.001)$' }).Count }
+        if ($inside -gt 0) {
+            $why = if ($info.HasProgram) { '这一层含程序文件' } elseif ($node.Depth -ge $MaxDepth) { '已到层数上限' } elseif ($info.Orphans.Count -gt 0) { '分卷不全' } else { '这一层还有其他内容' }
+            Write-Host "  [KEEP] $($node.Base): 里面还有 $inside 个压缩包，但$why，视为最终内容，不再往下拆" -ForegroundColor Yellow
+        }
+        Add-FinalContent $node
+    }
+}
+
+# 处理一层：解开这批压缩包 -> 分卷跨链重组 -> 判断每个产物是继续解还是落位。返回下一层要解的压缩包。
+$script:Blocked = @()
+function Invoke-Layer {
+    param([object[]]$Items = @())
+
+    $ready = @()
+    foreach ($item in $Items) {
+        try { Initialize-WorkItem $item; $ready += $item }
+        catch {
+            $chain = Resolve-Chain $item.Chain
+            $chain.Failures += "$(Split-Path -Leaf $item.Entry.Path): 准备失败 - $($_.Exception.Message)"
+            Write-Host "  [FAIL] $(Split-Path -Leaf $item.Entry.Path): $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+    Invoke-PasswordTrial -Items $ready
+
+    $nodes = @()
+    $locked = @()
+    foreach ($item in $ready) {
+        $chain = Resolve-Chain $item.Chain
+        $leaf = Split-Path -Leaf $item.Entry.Path
+        if (-not $item.Error) {
+            if ($item.CarvedPath) { Remove-Item -LiteralPath $item.CarvedPath -Force -ErrorAction SilentlyContinue }
+            # 中间压缩包已解开就删掉省空间；源文件（第 1 层）要等整条链成功
+            if ($item.Depth -gt 1) { [void](Remove-ArchiveGroup -Entry $item.Entry) }
+            # CleanupEntries 里放链对象本身：重组合并后据此得知哪些链并到了一起
+            $nodes += [pscustomobject]@{ Name = $chain.Name; Stage0Dir = $item.OutDir; CleanupEntries = @($chain); Chain = $chain; Depth = $item.Depth; Base = $item.Entry.Base; Multi = $item.Multi }
+            continue
+        }
+        if ($chain.KnownDepth -gt 0 -and $item.Depth -gt $chain.KnownDepth -and ($item.NeedPassword -or $item.ExitCode -eq 6)) { $locked += $item; continue }
+        Write-Host "  [FAIL] ${leaf}: $($item.Error)" -ForegroundColor Red
+        if ($item.NeedPassword) { $script:Blocked += $item; continue }
+        if ($item.CarvedPath) { Remove-Item -LiteralPath $item.CarvedPath -Force -ErrorAction SilentlyContinue }
+        $chain.Failures += "${leaf}: $($item.Error)"
+    }
+
+    # 固有层数之外解不开的压缩包本身就是内容，原样放进 output。整层都解不开时连同目录结构一起放，否则只挑出解不开的
+    foreach ($group in @($locked | Group-Object { $_.Layer.Stage0Dir })) {
+        foreach ($item in $group.Group) {
+            Write-Host "  [KEEP] $(Split-Path -Leaf $item.Entry.Path): $($item.Error)，原样放进 output" -ForegroundColor Yellow
+            if ($item.CarvedPath) { Remove-Item -LiteralPath $item.CarvedPath -Force -ErrorAction SilentlyContinue }
+            if ($item.OriginalName) {
+                try {
+                    Rename-Item -LiteralPath $item.Entry.Path -NewName $item.OriginalName -ErrorAction Stop
+                    $item.Entry.Path = Join-Path $item.Entry.Dir $item.OriginalName
+                } catch { Write-Host "  [WARN] 恢复原名失败: $($item.OriginalName)" -ForegroundColor Yellow }
+            }
+        }
+        $layer = $group.Group[0].Layer
+        if ($group.Count -eq $layer.ItemCount) { Add-FinalContent $layer; continue }
+        foreach ($item in $group.Group) {
+            $chain = Resolve-Chain $item.Chain
+            $dir = New-ChainSubDir $chain
+            $pattern = Get-ArchiveGroupPattern -Entry $item.Entry
+            try {
+                foreach ($f in @(Get-ChildItem -LiteralPath $item.Entry.Dir -File -Force | Where-Object { $_.FullName -ieq $item.Entry.Path -or ($pattern -and $_.Name -match $pattern) })) {
+                    Move-Item -LiteralPath $f.FullName -Destination (Join-Path $dir $f.Name) -ErrorAction Stop
+                }
+            } catch { $chain.Failures += "$(Split-Path -Leaf $item.Entry.Path): 移动失败 - $($_.Exception.Message)"; continue }
+            Add-FinalContent ([pscustomobject]@{ Stage0Dir = $dir; Chain = $chain; Depth = $layer.Depth; Base = $item.Entry.Base; Multi = $true })
+        }
+    }
+
+    $nodes = @(Merge-SplitVolumeGroups -Jobs $nodes)
+    foreach ($node in $nodes) { foreach ($c in $node.CleanupEntries) { Join-Chain -HostChain $node.Chain -Other $c } }
+    return @(Resolve-LayerOutput -Nodes $nodes)
+}
+
+# 一层一层解到底。解不开、需要补密码的留在 $script:Blocked 里，由调用方决定重试还是放弃。
+function Invoke-ExtractionLoop {
+    param([object[]]$Items = @())
+    while ($Items.Count -gt 0) {
+        $depths = @($Items | ForEach-Object { $_.Depth } | Sort-Object -Unique) -join '/'
+        Write-Host "`n第 $depths 层: $($Items.Count) 个压缩包" -ForegroundColor Yellow
+        Write-Host "----------------------------------------"
+        $Items = @(Invoke-Layer -Items $Items)
+    }
+}
+
+function Stop-BlockedItems {
+    foreach ($item in $script:Blocked) {
+        $chain = Resolve-Chain $item.Chain
+        $chain.Failures += "$(Split-Path -Leaf $item.Entry.Path): $($item.Error)"
+        if ($item.CarvedPath) { Remove-Item -LiteralPath $item.CarvedPath -Force -ErrorAction SilentlyContinue }
+    }
+    $script:Blocked = @()
+}
+
+# 续跑（仅固定来源的脚本使用）：上次留下的中间目录里还有压缩包、而源文件已经不在的，接着往下解，返回待解压缩包。
+# 源文件还在的直接从源文件重新开始，旧中间目录不动，只提示一声。NewChain 由调用方按目录建链，返回 $null 表示跳过。
+function Resume-Leftovers {
+    param([Parameter(Mandatory)][string]$Root, [object[]]$Chains = @(), [Parameter(Mandatory)][scriptblock]$NewChain)
+
+    if (-not (Test-Path -LiteralPath $Root)) { return }
+    $sourceNames = @($Chains | ForEach-Object { Get-SafeFolderName -Name $_.Base })
+    $nodes = @()
+    foreach ($dir in @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue)) {
+        if ((Get-LayerInfo -RootDir $dir.FullName).Archives.Count -eq 0) { continue }
+        if ($sourceNames -contains $dir.Name -or $sourceNames -contains ($dir.Name -replace '__\d+$', '')) {
+            Write-Host "[INFO] $(Split-Path -Leaf $Root)\$($dir.Name) 是上次留下的中间文件，本次从源文件重新解；确认不需要后可手动删除" -ForegroundColor DarkGray
+            continue
+        }
+        $chain = & $NewChain $dir
+        if ($null -eq $chain) { continue }
+        Write-Host "[RESUME] $(Split-Path -Leaf $Root)\$($dir.Name)" -ForegroundColor Cyan
+        $nodes += [pscustomobject]@{ Name = $chain.Name; Stage0Dir = $dir.FullName; CleanupEntries = @($chain); Chain = $chain; Depth = 1; Base = $dir.Name; Multi = $false }
+    }
+    $nodes = @(Merge-SplitVolumeGroups -Jobs $nodes)
+    foreach ($node in $nodes) { foreach ($c in $node.CleanupEntries) { Join-Chain -HostChain $node.Chain -Other $c } }
+    return @(Resolve-LayerOutput -Nodes $nodes)
+}
+
+# 收尾一条链。成功：随包附带的零散文件移到 output\_附带文件\<链名>\，删除源；失败：源恢复原名，中间文件保留。
+function Complete-Chain {
+    param([Parameter(Mandatory)][pscustomobject]$Chain)
+
+    $success = $Chain.Failures.Count -eq 0 -and $Chain.Leafs -gt 0
+    if ($success) {
+        try {
+            foreach ($dir in $Chain.Dirs) {
+                foreach ($f in @(Get-FilesWithPrunedDirs -RootDir $dir)) {
+                    $target = Join-Path (Join-Path $Output "_附带文件") $Chain.Name
+                    New-DirectoryIfMissing -Path $target
+                    Move-Item -LiteralPath $f.FullName -Destination (Get-UniqueFilePath -FilePath (Join-Path $target $f.Name)) -ErrorAction Stop
+                }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            $success = $false
+            $Chain.Failures += "附带文件移动失败 - $($_.Exception.Message)"
+        }
+    }
+
+    if ($success -and $DeleteFlag) {
+        foreach ($s in $Chain.Sources) { [void](Remove-ArchiveGroup -Entry $s.Entry) }
+        $note = if ($Chain.Sources.Count -gt 0) { "已删除 $($Chain.Sources.Count) 个源" } else { '续跑完成' }
+        Write-Host "[CHAIN OK] $($Chain.Name) -> $note" -ForegroundColor Green
+        return $true
+    }
+
+    foreach ($s in $Chain.Sources) {
+        if (-not $s.OriginalName) { continue }
+        try { Rename-Item -LiteralPath $s.Entry.Path -NewName $s.OriginalName -ErrorAction Stop }
+        catch { Write-Host "  [WARN] 恢复原名失败: $(Split-Path -Leaf $s.Entry.Path) -> $($s.OriginalName)" -ForegroundColor Yellow }
+    }
+    if ($success) {
+        Write-Host "[CHAIN OK] $($Chain.Name) -> 源文件保留（KeepFiles）" -ForegroundColor Green
+        return $true
+    }
+    if ($Chain.Failures.Count -eq 0) { $Chain.Failures += '没有得到任何最终内容' }
+    Write-Host "[CHAIN FAIL] $($Chain.Name)（源文件已保留）" -ForegroundColor Red
+    foreach ($m in $Chain.Failures) { Write-Host "    - $m" -ForegroundColor Red }
+    return $false
+}
+
+# 收尾：逐条链定成败、删源或恢复原名，清理空目录，打印汇总。返回失败的链数。
+function Complete-Run {
+    param([object[]]$Chains = @(), [Parameter(Mandatory)][string]$WorkRoot, [string[]]$ProtectDirs = @(), [string]$FailHint = "")
+
+    $ok = 0; $bad = 0
+    if ($Chains.Count -gt 0) {
+        Write-Host "`n收尾" -ForegroundColor Yellow
+        Write-Host "----------------------------------------"
+        foreach ($chain in $Chains) {
+            if ($null -ne $chain.MergedInto) { continue }
+            if (Complete-Chain $chain) { $ok++ } else { $bad++ }
+        }
+    }
+    if (Test-Path -LiteralPath $WorkRoot) {
+        Remove-EmptyDirs -Root $WorkRoot
+        if (@(Get-ChildItem -LiteralPath $WorkRoot -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $WorkRoot -Force -ErrorAction SilentlyContinue }
+    }
+    if ($DeleteFlag) { Remove-EmptyDirs -Root $WorkDir -ProtectDirs $ProtectDirs }
+
+    Write-Host ""
+    Write-Host "========================================" -ForegroundColor Cyan
+    Write-Host "全部完成: 成功 $ok，失败 $bad" -ForegroundColor Cyan
+    if ($bad -gt 0) { Write-Host "失败的源文件都已保留；中间文件在 $(Split-Path -Leaf $WorkRoot)$FailHint" -ForegroundColor Yellow }
+    Write-Host "========================================" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+# ==================== 落位 ====================
+# 整条链共用一个 output\<编号名>\；上一批遗留的同名目录自动避让（F_01 -> F_01__2）。
+function Move-FinalContent {
+    param([Parameter(Mandatory)][pscustomobject]$Node, [Parameter(Mandatory)][pscustomobject]$Chain)
+
+    if (-not $Chain.FinalDir) {
+        $Chain.FinalDir = Get-UniqueDirectoryPath -DirectoryPath (Join-Path $Output $Chain.Base)
+        New-DirectoryIfMissing -Path $Chain.FinalDir
+    }
+    Write-Host "         放入 output\$(Split-Path -Leaf $Chain.FinalDir)" -ForegroundColor DarkGray
+    if ($Node.Multi) { Move-SmartExtractedContent -TmpDir $Node.Stage0Dir -OutputDir $Chain.FinalDir -BaseName (Get-SafeFolderName -Name $Node.Base) }
+    else { Move-ExtractedContentIntoNamedDir -TmpDir $Node.Stage0Dir -TargetDir $Chain.FinalDir }
 }
 
 # ==================== 主流程 ====================
@@ -1351,130 +1955,38 @@ if (-not (Test-Path -LiteralPath $WinRarExe)) {
 }
 Write-Host "[OK] WinRAR: $WinRarExe" -ForegroundColor Green
 if ($Parallel -gt 1) { Write-Host "并行度: $Parallel" -ForegroundColor Gray }
+if (-not $DeleteFlag) { Write-Host "KeepFiles: 已启用（不删除任何源文件）" -ForegroundColor Gray }
 Write-Host ""
 
-foreach ($dir in @($Output0, $Output)) { New-DirectoryIfMissing -Path $dir }
-$excludeDirs = @($Output0, $Output)
+$excludeDirs = @($Output0, (Join-Path $WorkDir "output1"), (Join-Path $WorkDir "output0_auto"), $Output)
+$chains = @()
+$items = @()
 
-Write-Host "步骤 0: 手动分类 .mp4 / 裸压缩包 -> F_* / Y_* 编号名" -ForegroundColor Yellow
+Write-Host "手动分类压缩包 -> F_* / Y_* 编号名" -ForegroundColor Yellow
 Write-Host "----------------------------------------"
 Convert-ClassifiedSources -ExcludeDirs $excludeDirs
-
-Write-Host "`n步骤 1: 初始入口 -> output0\<来源>\<编号名>" -ForegroundColor Yellow
-Write-Host "----------------------------------------"
-$initialEntries = @(Get-ArchiveEntrypoints -RootDir $WorkDir -ExcludeDirs $excludeDirs)
-$jobs = @()
-if ($initialEntries.Count -eq 0) {
-    Write-Host "未发现可处理的初始压缩包" -ForegroundColor Gray
-} else {
-    $stage0Tasks = @()
-    foreach ($entry in $initialEntries) {
-        $archiveProfile = Get-ProfileForName -BaseName $entry.Base
-        if ($null -eq $archiveProfile) {
-            Write-Host "[SKIP] 未分类入口（非 F_*/Y_* 编号名）: $(Split-Path -Leaf $entry.Path)" -ForegroundColor DarkGray
-            continue
-        }
-
-        Write-Host "[ARCHIVE] $(Split-Path -Leaf $entry.Path) [$($archiveProfile.Display)]" -ForegroundColor Cyan
-        $targetName = Get-SafeFolderName -Name $entry.Base
-        $desired = Join-Path (Join-Path $Output0 $archiveProfile.Key) $targetName
-        $targetDir = Get-UniqueDirectoryPath -DirectoryPath $desired
-        if ($targetDir -ne $desired) {
-            Write-Host "  [RENAME] 目标目录已存在，改用: $(Split-Path -Leaf $targetDir)" -ForegroundColor Yellow
-        }
-        New-DirectoryIfMissing -Path $targetDir
-        $stage0Tasks += [pscustomobject]@{ Entry = $entry; TargetDir = $targetDir; ArchiveKey = $archiveProfile.Password; Name = (Split-Path -Leaf $targetDir); Profile = $archiveProfile }
-    }
-
-    foreach ($r in @(Invoke-ExtractionBatch -Tasks $stage0Tasks -ThrottleLimit $Parallel)) {
-        $leaf = Split-Path -Leaf $r.Task.Entry.Path
-        if ($r.Success) { Write-Host "  [OK] 第一层完成 [$($r.Task.Profile.Display)]: $leaf" -ForegroundColor Green }
-        else { Write-Host "  [FAIL] 第一层失败 [$($r.Task.Profile.Display)]: $leaf" -ForegroundColor Red }
-        $jobs += [pscustomobject]@{
-            Success   = $r.Success
-            Profile   = $r.Task.Profile
-            Source    = $r.Task.Entry
-            Stage0Dir = $r.Task.TargetDir
-            Name      = $r.Task.Name
-            CleanupEntries = if ($r.Success) { @($r.Task.Entry) } else { @() }
-        }
-    }
-    Write-Host ""
-}
-
-$successfulJobs = @($jobs | Where-Object { $_.Success })
-$resumedJobs = @(Get-ResumableStage0Jobs -ExistingJobs $successfulJobs)
-if ($resumedJobs.Count -gt 0) {
-    Write-Host "`n恢复已有 output0 中间任务: $($resumedJobs.Count) 个" -ForegroundColor Yellow
-    $successfulJobs = @($successfulJobs + $resumedJobs)
-}
-
-# 内层分卷被拆装进多个外层源时，把分散在各 stage0 目录的同组分卷聚齐并合并链（详见函数注释）
-$successfulJobs = @(Merge-SplitVolumeGroups -Jobs $successfulJobs)
-
-Write-Host "`n步骤 2: output0\<来源>\<编号名> -> output\<编号名>" -ForegroundColor Yellow
-Write-Host "----------------------------------------"
-$chainResults = @()
-$allFinalTasks = @()
-foreach ($job in $successfulJobs) {
-    $chain = [pscustomobject]@{
-        Name           = $job.Name
-        Profile        = $job.Profile
-        Job            = $job
-        Success        = $false
-        HasFinalTasks  = $false
-        FailedCount    = 0
-        FailedStage    = ""
-        CleanupEntries = @($job.CleanupEntries | Where-Object { $null -ne $_ })
-    }
-
-    # 整条链共用一个最终目录；上一批遗留的同名目录自动避让（F_01 -> F_01__2）。
-    $desiredFinalDir = Join-Path $Output $job.Name
-    $finalDir = Get-UniqueDirectoryPath -DirectoryPath $desiredFinalDir
-    if ($finalDir -ne $desiredFinalDir) {
-        Write-Host "  [RENAME] output\$($job.Name) 已存在，本批改用: $(Split-Path -Leaf $finalDir)" -ForegroundColor Yellow
-    }
-
-    Write-Host "[$($job.Profile.Display)] $($job.Name): output0\$($job.Profile.Key)\$($job.Name) -> output\$(Split-Path -Leaf $finalDir)" -ForegroundColor Cyan
-    $finalTasks = @(Get-FinalLayerTasks -SourceDir $job.Stage0Dir -FinalDir $finalDir -ArchiveKey $job.Profile.Password)
-    if ($finalTasks.Count -eq 0) {
-        Write-Host "[最终层] 未发现可解压的压缩包" -ForegroundColor Gray
-    } else {
-        $chain.HasFinalTasks = $true
-        foreach ($t in $finalTasks) { $t | Add-Member -NotePropertyName Chain -NotePropertyValue $chain }
-        $allFinalTasks += $finalTasks
-    }
-    $chainResults += $chain
-}
-
-foreach ($r in @(Invoke-ExtractionBatch -Tasks $allFinalTasks -ThrottleLimit $Parallel)) {
-    Complete-FinalLayerResult -Result $r -LayerName "最终层"
-    $chain = $r.Task.Chain
-    $chain.CleanupEntries = @($chain.CleanupEntries + $r.Task.Entry)
-    if (-not $r.Success) { $chain.FailedCount++ }
-}
-
-Write-Host ""
-foreach ($chain in $chainResults) {
-    $chain.Success = $chain.HasFinalTasks -and ($chain.FailedCount -eq 0)
-    if (-not $chain.Success) { $chain.FailedStage = "最终层" }
-    if ($chain.Success) { Write-Host "[CHAIN OK] $($chain.Name)" -ForegroundColor Green }
-    else { Write-Host "[CHAIN FAIL] $($chain.Name): $($chain.FailedStage)" -ForegroundColor Red }
-}
 Write-Host ""
 
-if ($DeleteFlag) { Invoke-CompletedChainCleanup -Chains $chainResults }
+foreach ($archive in @(Get-SourceArchives -ExcludeDirs $excludeDirs)) {
+    $archiveProfile = Get-ProfileForName -BaseName $archive.Entry.Base
+    if ($null -eq $archiveProfile) { continue }   # 选了跳过，或改名失败
+    Write-Host "[SOURCE] $(Split-Path -Leaf $archive.Entry.Path)（$(Get-ArchiveLabel $archive)）[$($archiveProfile.Display)]" -ForegroundColor Cyan
+    $chain = New-Chain -Base $archive.Entry.Base -Root (Join-Path $Output0 $archiveProfile.Key) -Archive $archive -Passwords $archiveProfile.Password -KnownDepth $archiveProfile.Depth
+    $chains += $chain
+    $items += New-WorkItem -Chain $chain -Archive $archive
+}
+if ($items.Count -eq 0) { Write-Host "没有要处理的压缩包" -ForegroundColor Gray }
 
-if ($DeleteFlag) {
-    Write-Host "`n清点空文件夹..." -ForegroundColor Yellow
-    Write-Host "----------------------------------------"
-    Remove-IntermediateDirsIfEmpty -Dirs @($Output0)
-    Remove-EmptyDirs -Root $WorkDir -ProtectDirs @($Output)
+foreach ($key in 'FLYYZ', 'yecgaa') {
+    $items += @(Resume-Leftovers -Root (Join-Path $Output0 $key) -Chains $chains -NewChain {
+        param($dir)
+        $chain = New-Chain -Base $dir.Name -Dir $dir.FullName -Passwords $Profiles[$key].Password -KnownDepth $Profiles[$key].Depth
+        $script:chains += $chain
+        $chain
+    })
 }
 
-Write-Host ""
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "全部完成" -ForegroundColor Cyan
-Write-Host "========================================" -ForegroundColor Cyan
-Write-Host ""
+Invoke-ExtractionLoop -Items $items
+Stop-BlockedItems
+Complete-Run -Chains $chains -WorkRoot $Output0 -ProtectDirs @($Output)
 Read-Host "按回车键退出"
