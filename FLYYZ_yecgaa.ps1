@@ -669,7 +669,30 @@ function Start-WinRARExtract {
     return [pscustomobject]@{ Proc = $proc; ArchivePath = $ArchivePath; TargetDir = $TargetDir; LogPath = $logPath }
 }
 
-# 等待解压进程退出并校验结果：退出码为 0、错误日志为空、确实解出了内容，三者缺一不可。
+# 按内容判断是否 zip：开头是 PK，或开头不是 7z/rar 且尾部有 zip 结束记录（隐写在视频/图片后面的 zip）。
+function Test-IsZipArchive {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $fs = $null
+    try {
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $latin1 = [System.Text.Encoding]::GetEncoding(28591)   # 字节与字符一一对应，可直接按字符串检索
+        $buf = New-Object byte[] 65557
+        $head = $latin1.GetString($buf, 0, $fs.Read($buf, 0, 4))
+        if ($head.StartsWith('PK', [System.StringComparison]::Ordinal)) { return $true }
+        if ($head -ceq 'Rar!' -or $head -ceq ("7z" + [char]0xBC + [char]0xAF)) { return $false }
+        [void]$fs.Seek(-[Math]::Min($fs.Length, $buf.Length), [System.IO.SeekOrigin]::End)
+        $len = 0
+        while (($n = $fs.Read($buf, $len, $buf.Length - $len)) -gt 0) { $len += $n }
+        return $latin1.GetString($buf, 0, $len).Contains("PK" + [char]5 + [char]6)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $fs) { $fs.Dispose() }
+    }
+}
+
+# 等待解压进程退出并校验结果：退出码为 0、错误日志为空（zip 除外）、确实解出了内容，三者缺一不可。
 function Complete-WinRARExtract {
     param([Parameter(Mandatory)][pscustomobject]$ExtractJob)
 
@@ -691,7 +714,9 @@ function Complete-WinRARExtract {
 
     # 加密 7z（尤其"仅存储"方式）密码错误或文件损坏时，WinRAR 会返回 0 并留下空文件夹或部分文件，
     # 退出码与"解出了内容"两项检查都会被骗过而误删源文件，只有错误日志可靠。
-    if ($lastError) {
+    # zip 则相反：退出码可靠，日志反而会误报——隐写工具会在文件尾部写入假的 RAR 签名，
+    # WinRAR 正常解出 zip 的同时也会记一条"主压缩文件头已损坏"。
+    if ($lastError -and -not (Test-IsZipArchive -Path $ExtractJob.ArchivePath)) {
         Write-Host "  [FAIL] 退出码 0 但 WinRAR 记录了错误（密码错误或文件损坏）: $(Split-Path -Leaf $ExtractJob.ArchivePath)" -ForegroundColor Red
         Write-Host "         $($lastError.Trim())" -ForegroundColor DarkGray
         return $false
