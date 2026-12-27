@@ -48,10 +48,10 @@
 | `PADIO.ps1` | `PADIO294` | 2 | mp4 → output0 → output | 智能落位 |
 | `FLYYZ_fixed.ps1` | `FLYYZ` | 2 | mp4 → output0 → output | 智能落位 |
 | `yecgaa_fixed.ps1` | `yecgaa` | 2 | mp4 → output0 → output | 智能落位 |
-| `yejiang.ps1` | `yejiang` | 2 | mp4 → output0 → output（中间层 .jpg 伪装自动还原） | 智能落位 |
+| `yejiang.ps1` | `yejiang` | 2 起，循环 | 按内容识别 → 循环解压 → output（含 .jpg 伪装） | 智能落位 |
 | `DORO.ps1` | `doro` | 3 | mp4 → output0 → output1 → output | 智能落位 |
-| `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | 按文件名分类后走 PADIO 或 DORO 管线 | 智能落位 |
-| `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | 逐个手动分类（.mp4 与裸压缩包），改名 F_xx / Y_xx → output0\来源 → output\编号名 | 编号目录 |
+| `DORO_PADIO.ps1` | `doro` / `PADIO294` | 3 / 2 起，循环 | 按文件名分类 → 循环解压 → output | 智能落位 |
+| `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 起，循环 | 逐个手动分类，改名 F_xx / Y_xx → 循环解压 → output\编号名 | 编号目录 |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | 直接解压到 output（按相对路径，不改名 mp4） | 结构保留 |
 | `custom.ps1` | 自定义（运行时输入，或 `-Password` 传入） | 1 | 直接解压；落位与删除策略用方向键菜单选（参数 `-Mode output/inplace`、`-KeepFiles` 可跳过交互） | 结构保留到 output / 就地平铺，均不套同名文件夹 |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output（中间层 .jpg 伪装自动还原） | 结构保留 / 扁平化 |
@@ -67,6 +67,7 @@
 - `-WorkDir <路径>`：工作目录，默认是脚本所在目录。
 - `-KeepFiles`：保留所有源文件（默认整条链成功后删除源压缩包）。
 - `-Password <密码>`：覆盖默认密码（仅单来源脚本支持）。
+- `-MaxDepth <N>`：最多解多少层，默认 10（仅循环解压的脚本：`auto.ps1`、`yejiang.ps1`、`DORO_PADIO.ps1`、`FLYYZ_yecgaa.ps1`）。
 - `-Parallel <N>`：最多 N 个 WinRAR 同时解压（默认 1 = 串行）；落位与删除始终串行。SSD 建议 2-4，机械硬盘建议保持 1（并行寻道反而更慢）。
 
 `yejiang_split_steps_step3_mode.ps1` 是唯一的例外——运行前请编辑文件顶部的变量：
@@ -101,12 +102,21 @@
 
 不支持：apate 等会改写文件头的伪装工具，以及改掉了分卷后缀的分卷。这些文件会被跳过或按失败处理，源文件都原样保留。
 
+### 循环解压的固定来源脚本
+
+`yejiang.ps1`、`DORO_PADIO.ps1`、`FLYYZ_yecgaa.ps1` 使用与 `auto.ps1` 相同的识别和循环逻辑，分类方式、密码和落位方式不变。区别在于它们知道来源通常有几层：
+
+- **通常的层数以内**：见到压缩包就解，不管同一层里附带了多大的其他文件。
+- **超出之后**：按上面的停止规则决定是否继续。用该来源的密码解不开的包视为内容本身，原样放进 `output\`，不算失败。
+- **层数不足**：提前到达最终内容时正常落位，并显示 `[NOTE]` 提示。
+- **续跑**：`output0\` 里有上次留下的压缩包、而源文件已经不在时，接着往下解；源文件还在则从源文件重新开始。
+
 ## 工作原理
 
-除 `auto.ps1` 外，每个脚本都遵循同一套心智模型：
+除上述四个循环解压的脚本外，每个脚本都遵循同一套心智模型：
 
 1. **阶段 0 — 去伪装**（`direct` 管线跳过）：把 `.mp4` 改名为 `.zip`，用 WinRAR 解压到隔离的 `output0\<条目名>\`。
-2. **阶段 1+ — 逐层解包**：对上一层目录里发现的压缩包再次解压。每个脚本层数固定（1 / 2 / 3）；需要不限层数时用 `auto.ps1`。
+2. **阶段 1+ — 逐层解包**：对上一层目录里发现的压缩包再次解压。每个脚本层数固定（1 / 2 / 3）；需要不限层数时用循环解压的脚本。
 3. **最终落位**：最后一层把内容放进 `output\`（智能落位或结构保留，按脚本而定）。
 4. **链式清理**：只有当某个源的整条链全部成功后，才删除它的压缩包；随后清理空的中间目录。
 
@@ -126,7 +136,7 @@
 
 - **跨链分卷重组**（`Merge-SplitVolumeGroups`，除 direct 管线的 `c291dGhwbHVz.ps1` 与 `custom.ps1`（无隔离目录、天然免疫）外全部脚本内置）：有的批次把内层先切成分卷（zip/7z/rar 各式），再把**每一卷**单独伪装成一个 mp4。阶段 0 的隔离目录会把同组分卷拆散到多个 `output0\` 子目录，下一层从入口卷解压会因找不到后续卷而失败。引擎在下一层扫描前把分散的同组卷聚回入口卷所在目录，并把相关链合并——整组解压成功才删全部外层源，失败则全部保留；入口卷缺失、卷名重复或目录混装其他文件时保守放弃重组并警告。
 
-- **yejiang 的 .jpg 伪装**（`Convert-JpgToZip`，仅 yejiang 管线：`yejiang.ps1`、`yejiang_split_steps_step3_mode.ps1`、`extract.ps1` 的 yejiang 三种模式）：yejiang 的中间压缩包还可能再伪装成 `.jpg`。第二次解压扫描入口之前，先在中间目录里递归查找 `.jpg`，把文件末尾带 zip 结构（EOCD 签名 `PK\x05\x06`）的改名为 `.zip`，然后照常解压、随链清理。zip 直接改扩展名、图片后面追加 zip 的「图种」都能识别。真正的图片保持原名不动，否则改成 `.zip` 后必然解压失败，拖垮整条链。`yejiang.ps1` 与 simple 模式在断点续传扫描之前做这一步，所以旧运行留下的、只剩 `.jpg` 的 `output0` 目录也能续跑。
+- **yejiang 的 .jpg 伪装**（`Convert-JpgToZip`，用于 `yejiang_split_steps_step3_mode.ps1` 和 `extract.ps1` 的 yejiang 三种模式；`yejiang.ps1` 由循环引擎按内容识别，不需要这一步）：yejiang 的中间压缩包还可能再伪装成 `.jpg`。第二次解压扫描入口之前，先在中间目录里递归查找 `.jpg`，把文件末尾带 zip 结构（EOCD 签名 `PK\x05\x06`）的改名为 `.zip`，然后照常解压、随链清理。zip 直接改扩展名、图片后面追加 zip 的「图种」都能识别。真正的图片保持原名不动，否则改成 `.zip` 后必然解压失败，拖垮整条链。simple 模式在断点续传扫描之前做这一步，所以旧运行留下的、只剩 `.jpg` 的 `output0` 目录也能续跑。
 
 - **断点续传**：若上次运行已完成阶段 0、之后才失败，重跑时会扫描仍含压缩包的 `output0\<条目名>\` 目录并作为阶段 0 任务续跑，免去手动恢复已删除源 `.zip` 的麻烦。
 
@@ -197,10 +207,10 @@ Drop the `.mp4` / archive files into the script's directory, then run:
 | `PADIO.ps1` | `PADIO294` | 2 | mp4 → output0 → output | smart |
 | `FLYYZ_fixed.ps1` | `FLYYZ` | 2 | mp4 → output0 → output | smart |
 | `yecgaa_fixed.ps1` | `yecgaa` | 2 | mp4 → output0 → output | smart |
-| `yejiang.ps1` | `yejiang` | 2 | mp4 → output0 → output (inner .jpg disguise auto-restored) | smart |
+| `yejiang.ps1` | `yejiang` | 2+, loop | detect by content → extract in a loop → output (incl. .jpg disguise) | smart |
 | `DORO.ps1` | `doro` | 3 | mp4 → output0 → output1 → output | smart |
-| `DORO_PADIO.ps1` | `doro` / `PADIO294` | 2/3 | classified into the PADIO or DORO pipeline | smart |
-| `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2 | per-file manual classify (mp4 and raw archives), renamed F_xx / Y_xx → output0\source → output\number | numbered dir |
+| `DORO_PADIO.ps1` | `doro` / `PADIO294` | 3+ / 2+, loop | classified by file name → extract in a loop → output | smart |
+| `FLYYZ_yecgaa.ps1` | `FLYYZ` / `yecgaa` | 2+, loop | per-file manual classify, renamed F_xx / Y_xx → extract in a loop → output\number | numbered dir |
 | `c291dGhwbHVz.ps1` | `c291dGhwbHVz` | 1 | direct to output (by relative path, no mp4 rename) | structure-preserving |
 | `custom.ps1` | custom (typed at run time, or `-Password`) | 1 | direct; placement + deletion chosen via arrow-key menus (bypass with `-Mode output/inplace`, `-KeepFiles`) | structure-preserving / in-place flatten, never a same-name folder |
 | `yejiang_split_steps_step3_mode.ps1` | `yejiang` | 2 | mp4 → output0 → output (inner .jpg disguise auto-restored) | structure-preserving / flatten |
@@ -216,6 +226,7 @@ Except for `yejiang_split_steps_step3_mode.ps1`, every script is parameter-based
 - `-WorkDir <path>`: work directory, defaults to the script's location.
 - `-KeepFiles`: keep all source files (by default source archives are deleted after a chain fully succeeds).
 - `-Password <pw>`: override the default password (single-source scripts only).
+- `-MaxDepth <N>`: maximum number of layers, default 10 (looping scripts only: `auto.ps1`, `yejiang.ps1`, `DORO_PADIO.ps1`, `FLYYZ_yecgaa.ps1`).
 - `-Parallel <N>`: up to N concurrent WinRAR extractions (default 1 = serial); placement and deletion always stay serial. 2-4 recommended on SSDs; keep 1 on HDDs (parallel seeking is slower).
 
 `yejiang_split_steps_step3_mode.ps1` is the one exception — edit the variables at the top of the file before running:
@@ -250,12 +261,21 @@ Its own parameters: `-Password <one or more>`, `-PasswordFile <path>`, `-MaxDept
 
 Not supported: tools such as apate that rewrite the file header, and split volumes whose volume suffix was changed. These are skipped or reported as failed; the files stay as they were.
 
+### Looping scripts with a fixed source
+
+`yejiang.ps1`, `DORO_PADIO.ps1` and `FLYYZ_yecgaa.ps1` use the same detection and loop as `auto.ps1`; their classification, passwords and placement are unchanged. The difference is that they know how many layers the source usually has:
+
+- **Within the usual depth**: every archive is extracted, no matter how large the other files in the same layer are.
+- **Beyond it**: the stop rule above decides whether to go deeper. An archive the source's password cannot open is content in its own right; it is placed in `output\` as is and does not count as a failure.
+- **Fewer layers than usual**: the content is placed normally, with a `[NOTE]` line.
+- **Resume**: if `output0\` still holds archives from an earlier run and the source file is gone, extraction continues from there; if the source is still present, it starts over from the source.
+
 ## How It Works
 
-Except for `auto.ps1`, every script follows the same mental model:
+Except for the four looping scripts above, every script follows the same mental model:
 
 1. **Stage 0 — Unmask** (skipped by the `direct` pipeline): rename `.mp4` → `.zip`, extract with WinRAR into an isolated `output0\<entry-name>\`.
-2. **Stage 1+ — Unwrap**: re-extract the archives found in the previous stage's directory. Each script has a fixed depth (1 / 2 / 3); use `auto.ps1` when the depth is unknown.
+2. **Stage 1+ — Unwrap**: re-extract the archives found in the previous stage's directory. Each script has a fixed depth (1 / 2 / 3); use a looping script when the depth varies.
 3. **Final placement**: the last layer places content into `output\` (smart or structure-preserving, per script).
 4. **Chain-scoped cleanup**: a source's archives are deleted only after its whole chain succeeds; then empty intermediate dirs are removed.
 
@@ -275,7 +295,7 @@ Except for `auto.ps1`, every script follows the same mental model:
 
 - **Cross-chain volume regrouping** (`Merge-SplitVolumeGroups`, built into every script except the direct pipelines `c291dGhwbHVz.ps1` and `custom.ps1`, which have no isolation dirs and are immune): some batches split the inner archive into a multi-volume set (zip/7z/rar) and disguise **each volume** as its own mp4. Stage-0 isolation then scatters the set across multiple `output0\` subdirs and the next layer fails from the entry volume (WinRAR cannot search volumes across directories). Before the next layer's scan, the engine moves scattered volumes of the same group back into the entry volume's directory and merges the involved chains — the whole set of outer sources is deleted only when the regrouped extraction succeeds, and all preserved on failure; missing entry volume, duplicate volume names, or mixed-content dirs make it conservatively skip the group with a warning.
 
-- **yejiang .jpg disguise** (`Convert-JpgToZip`, yejiang pipelines only: `yejiang.ps1`, `yejiang_split_steps_step3_mode.ps1`, and all three yejiang modes of `extract.ps1`): yejiang's intermediate archives may additionally be disguised as `.jpg`. Before the second extraction scans for entrypoints, the intermediate dirs are searched recursively for `.jpg` files, and those whose tail carries a zip structure (EOCD signature `PK\x05\x06`) are renamed to `.zip`, then extracted and chain-cleaned as usual. Both a zip with a changed extension and an image with a zip appended to it are detected. Real images keep their name; renaming one to `.zip` would fail extraction and sink the whole chain. `yejiang.ps1` and the simple mode run this before the resume scan, so an `output0` dir left by an earlier run that holds only a `.jpg` is resumed too.
+- **yejiang .jpg disguise** (`Convert-JpgToZip`, used by `yejiang_split_steps_step3_mode.ps1` and all three yejiang modes of `extract.ps1`; `yejiang.ps1` detects by content in the loop engine and does not need this step): yejiang's intermediate archives may additionally be disguised as `.jpg`. Before the second extraction scans for entrypoints, the intermediate dirs are searched recursively for `.jpg` files, and those whose tail carries a zip structure (EOCD signature `PK\x05\x06`) are renamed to `.zip`, then extracted and chain-cleaned as usual. Both a zip with a changed extension and an image with a zip appended to it are detected. Real images keep their name; renaming one to `.zip` would fail extraction and sink the whole chain. The simple mode runs this before the resume scan, so an `output0` dir left by an earlier run that holds only a `.jpg` is resumed too.
 
 - **Resume**: if a prior run finished stage 0 and only failed later, a rerun scans `output0\<entry-name>\` dirs that still contain archives and resumes them as stage-0 jobs — no need to manually restore already-deleted source `.zip` files.
 
